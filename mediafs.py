@@ -11,12 +11,18 @@ import argparse
 import getpass
 import hashlib
 import hmac
+import importlib
+import logging
 import json
 import os
 import secrets
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
+from pathlib import PureWindowsPath
 from typing import Iterable
 
 from cryptography.exceptions import InvalidTag
@@ -42,6 +48,8 @@ SCRYPT_N = 2**15
 SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * MIB
+DEFAULT_VOLUME_LABEL = "MediaFS"
+DEFAULT_SDDL = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
 
 VIDEO_EXTENSIONS = {
     ".3gp",
@@ -688,6 +696,25 @@ def validate_mediafs_name(name: str) -> str:
     return normalized
 
 
+def resolve_mediafs_name(metadata: dict, name: str) -> str:
+    name = validate_mediafs_name(name)
+    if name in metadata["files"]:
+        return name
+    folded = name.casefold()
+    for existing_name in metadata["files"]:
+        if existing_name.casefold() == folded:
+            return existing_name
+    raise ValueError(f"file not found: {name}")
+
+
+def mediafs_name_exists(metadata: dict, name: str) -> bool:
+    try:
+        resolve_mediafs_name(metadata, name)
+    except ValueError:
+        return False
+    return True
+
+
 def used_data_blocks(metadata: dict) -> set[int]:
     used: set[int] = set()
     for entry in metadata["files"].values():
@@ -698,6 +725,8 @@ def used_data_blocks(metadata: dict) -> set[int]:
 def allocate_data_blocks(volume: EncryptedVolume, metadata: dict, count: int) -> list[int]:
     if count < 0:
         raise ValueError("block count must not be negative")
+    if count == 0:
+        return []
     used = used_data_blocks(metadata)
     blocks: list[int] = []
     for block_index in range(volume.superblock["first_data_block"], volume.superblock["block_count"]):
@@ -715,7 +744,7 @@ def put_mediafs_file(volume: EncryptedVolume, source_path: Path, name: str) -> d
         raise ValueError(f"source file does not exist: {source_path}")
 
     metadata = load_fs_metadata(volume)
-    if name in metadata["files"]:
+    if mediafs_name_exists(metadata, name):
         raise ValueError(f"file already exists: {name}")
 
     file_size = source_path.stat().st_size
@@ -743,8 +772,8 @@ def get_mediafs_file(volume: EncryptedVolume, name: str, output_path: Path) -> d
     name = validate_mediafs_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        entry = metadata["files"][name]
-    except KeyError as exc:
+        entry = metadata["files"][resolve_mediafs_name(metadata, name)]
+    except ValueError as exc:
         raise ValueError(f"file not found: {name}") from exc
     if output_path.exists():
         raise FileExistsError(f"output already exists: {output_path}")
@@ -766,8 +795,8 @@ def remove_mediafs_file(volume: EncryptedVolume, name: str) -> dict:
     name = validate_mediafs_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        entry = metadata["files"].pop(name)
-    except KeyError as exc:
+        entry = metadata["files"].pop(resolve_mediafs_name(metadata, name))
+    except ValueError as exc:
         raise ValueError(f"file not found: {name}") from exc
     save_fs_metadata(volume, metadata)
     volume.store.flush()
@@ -776,6 +805,500 @@ def remove_mediafs_file(volume: EncryptedVolume, name: str) -> dict:
 
 def list_mediafs_files(volume: EncryptedVolume) -> dict:
     return load_fs_metadata(volume)
+
+
+def read_mediafs_file_bytes(volume: EncryptedVolume, name: str) -> bytes:
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        entry = metadata["files"][resolve_mediafs_name(metadata, name)]
+    except ValueError as exc:
+        raise ValueError(f"file not found: {name}") from exc
+
+    chunks: list[bytes] = []
+    remaining = entry["size"]
+    for block_index in entry["blocks"]:
+        plaintext = decrypt_volume_block(volume, block_index)
+        chunk = plaintext[: min(remaining, volume.plaintext_block_size)]
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        if remaining == 0:
+            break
+    return b"".join(chunks)
+
+
+def write_mediafs_file_bytes(volume: EncryptedVolume, name: str, data: bytes) -> dict:
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        storage_name = resolve_mediafs_name(metadata, name)
+    except ValueError:
+        storage_name = name
+    old_entry = metadata["files"].get(storage_name)
+    if old_entry is not None:
+        del metadata["files"][storage_name]
+
+    block_count = (len(data) + volume.plaintext_block_size - 1) // volume.plaintext_block_size
+    blocks = allocate_data_blocks(volume, metadata, block_count)
+    for index, block_index in enumerate(blocks):
+        start = index * volume.plaintext_block_size
+        chunk = data[start : start + volume.plaintext_block_size]
+        write_volume_block(volume, block_index, chunk)
+
+    now = int(time.time())
+    entry = {
+        "size": len(data),
+        "blocks": blocks,
+        "created_at": old_entry["created_at"] if old_entry else now,
+        "updated_at": now,
+    }
+    metadata["files"][storage_name] = entry
+    save_fs_metadata(volume, metadata)
+    volume.store.flush()
+    return entry
+
+
+def resize_mediafs_file(volume: EncryptedVolume, name: str, size: int) -> dict:
+    if size < 0:
+        raise ValueError("file size must not be negative")
+    current = read_mediafs_file_bytes(volume, name) if mediafs_file_exists(volume, name) else b""
+    if size < len(current):
+        data = current[:size]
+    else:
+        data = current + b"\0" * (size - len(current))
+    return write_mediafs_file_bytes(volume, name, data)
+
+
+def mediafs_file_exists(volume: EncryptedVolume, name: str) -> bool:
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    return mediafs_name_exists(metadata, name)
+
+
+def rename_mediafs_file(volume: EncryptedVolume, old_name: str, new_name: str, replace: bool) -> dict:
+    old_name = validate_mediafs_name(old_name)
+    new_name = validate_mediafs_name(new_name)
+    metadata = load_fs_metadata(volume)
+    try:
+        old_storage_name = resolve_mediafs_name(metadata, old_name)
+    except ValueError:
+        raise ValueError(f"file not found: {old_name}")
+    try:
+        existing_new_name = resolve_mediafs_name(metadata, new_name)
+    except ValueError:
+        existing_new_name = None
+    if existing_new_name is not None and not replace:
+        raise ValueError(f"file already exists: {new_name}")
+    entry = metadata["files"].pop(old_storage_name)
+    if existing_new_name is not None:
+        metadata["files"].pop(existing_new_name)
+    entry["updated_at"] = int(time.time())
+    metadata["files"][new_name] = entry
+    save_fs_metadata(volume, metadata)
+    volume.store.flush()
+    return entry
+
+
+def slice_mediafs_file(volume: EncryptedVolume, name: str, offset: int, length: int) -> bytes:
+    if offset < 0 or length < 0:
+        raise ValueError("offset and length must not be negative")
+    data = read_mediafs_file_bytes(volume, name)
+    return data[offset : offset + length]
+
+
+def patch_mediafs_file(
+    volume: EncryptedVolume,
+    name: str,
+    patch: bytes,
+    offset: int,
+    write_to_end_of_file: bool = False,
+) -> int:
+    if offset < 0:
+        raise ValueError("offset must not be negative")
+    current = read_mediafs_file_bytes(volume, name) if mediafs_file_exists(volume, name) else b""
+    if write_to_end_of_file:
+        offset = len(current)
+    if offset > len(current):
+        current += b"\0" * (offset - len(current))
+    updated = current[:offset] + patch
+    if offset + len(patch) < len(current):
+        updated += current[offset + len(patch) :]
+    write_mediafs_file_bytes(volume, name, updated)
+    return len(patch)
+
+
+def win_operation(fn):
+    name = fn.__name__
+
+    @wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        head = args[0] if args else None
+        tail = args[1:] if args else ()
+        try:
+            with self._thread_lock:
+                result = fn(self, *args, **kwargs)
+        except Exception as exc:
+            logging.info(f" NOK | {name:20} | {head!r:20} | {tail!r:20} | {exc!r}")
+            raise
+        logging.info(f" OK! | {name:20} | {head!r:20} | {tail!r:20} | {result!r}")
+        return result
+
+    return wrapper
+
+
+class MountedMediaContext:
+    def __init__(self, name: str | None):
+        self.name = name
+
+    @property
+    def is_root(self) -> bool:
+        return self.name is None
+
+    def __repr__(self) -> str:
+        return "MountedMediaContext:/" if self.is_root else f"MountedMediaContext:{self.name}"
+
+
+def windows_path_to_media_name(file_name: str) -> str | None:
+    path = PureWindowsPath(file_name)
+    if str(path) in {"\\", "/"}:
+        return None
+    parts = [part for part in path.parts if part not in {"\\", "/"}]
+    if len(parts) != 1:
+        raise ValueError("only root-level files are supported in this phase")
+    return validate_mediafs_name(parts[0])
+
+
+def create_media_file_system(
+    mountpoint: str,
+    folder: Path,
+    password: str,
+    label: str = DEFAULT_VOLUME_LABEL,
+    recursive: bool = True,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    verbose: bool = True,
+    debug: bool = False,
+):
+    winfspy = importlib.import_module("winfspy")
+    security_descriptor_module = importlib.import_module(
+        "winfspy.plumbing.security_descriptor"
+    )
+    win32_filetime_module = importlib.import_module("winfspy.plumbing.win32_filetime")
+
+    BaseFileSystemOperations = getattr(winfspy, "BaseFileSystemOperations")
+    CREATE_FILE_CREATE_OPTIONS = getattr(winfspy, "CREATE_FILE_CREATE_OPTIONS")
+    FILE_ATTRIBUTE = getattr(winfspy, "FILE_ATTRIBUTE")
+    FileSystem = getattr(winfspy, "FileSystem")
+    NTStatusAccessDenied = getattr(winfspy, "NTStatusAccessDenied")
+    NTStatusDirectoryNotEmpty = getattr(winfspy, "NTStatusDirectoryNotEmpty")
+    NTStatusEndOfFile = getattr(winfspy, "NTStatusEndOfFile")
+    NTStatusMediaWriteProtected = getattr(winfspy, "NTStatusMediaWriteProtected")
+    NTStatusNotADirectory = getattr(winfspy, "NTStatusNotADirectory")
+    NTStatusObjectNameCollision = getattr(winfspy, "NTStatusObjectNameCollision")
+    NTStatusObjectNameNotFound = getattr(winfspy, "NTStatusObjectNameNotFound")
+    enable_debug_log = getattr(winfspy, "enable_debug_log")
+    SecurityDescriptor = getattr(security_descriptor_module, "SecurityDescriptor")
+    filetime_now = getattr(win32_filetime_module, "filetime_now")
+
+    if debug:
+        enable_debug_log()
+    if verbose:
+        logging.basicConfig(stream=sys.stdout, level=logging.INFO)
+
+    store = open_span_store(folder, recursive, block_size)
+    volume = open_encrypted_volume(store, password)
+
+    class MediaFileSystemOperations(BaseFileSystemOperations):
+        def __init__(self):
+            super().__init__()
+            self.volume = volume
+            self.read_only = False
+            self._thread_lock = threading.Lock()
+            self._default_sd = SecurityDescriptor.from_string(DEFAULT_SDDL)
+            self._volume_info = {
+                "total_size": volume.superblock["usable_bytes"],
+                "free_size": self._free_size_unlocked(),
+                "volume_label": label[:31],
+            }
+
+        def _metadata_unlocked(self) -> dict:
+            return load_fs_metadata(self.volume)
+
+        def _free_size_unlocked(self) -> int:
+            metadata = load_fs_metadata(self.volume)
+            used = len(used_data_blocks(metadata))
+            data_blocks = max(0, self.volume.superblock["block_count"] - FIRST_DATA_BLOCK_INDEX)
+            return max(0, data_blocks - used) * self.volume.plaintext_block_size
+
+        def _file_info_unlocked(self, name: str | None) -> dict:
+            now = filetime_now()
+            if name is None:
+                return {
+                    "file_attributes": FILE_ATTRIBUTE.FILE_ATTRIBUTE_DIRECTORY,
+                    "allocation_size": 0,
+                    "file_size": 0,
+                    "creation_time": now,
+                    "last_access_time": now,
+                    "last_write_time": now,
+                    "change_time": now,
+                    "index_number": 0,
+                }
+
+            metadata = self._metadata_unlocked()
+            try:
+                storage_name = resolve_mediafs_name(metadata, name)
+                entry = metadata["files"][storage_name]
+            except ValueError as exc:
+                raise NTStatusObjectNameNotFound() from exc
+            size = entry["size"]
+            allocation_size = (
+                (size + self.volume.store.block_size - 1)
+                // self.volume.store.block_size
+                * self.volume.store.block_size
+            )
+            return {
+                "file_attributes": FILE_ATTRIBUTE.FILE_ATTRIBUTE_ARCHIVE,
+                "allocation_size": allocation_size,
+                "file_size": size,
+                "creation_time": now,
+                "last_access_time": now,
+                "last_write_time": now,
+                "change_time": now,
+                "index_number": abs(hash(storage_name)) & 0xFFFFFFFF,
+            }
+
+        def _ensure_file_unlocked(self, name: str) -> None:
+            if not mediafs_file_exists(self.volume, name):
+                raise NTStatusObjectNameNotFound()
+
+        @win_operation
+        def get_volume_info(self):
+            self._volume_info["free_size"] = self._free_size_unlocked()
+            return self._volume_info
+
+        @win_operation
+        def set_volume_label(self, volume_label):
+            self._volume_info["volume_label"] = volume_label[:31]
+
+        @win_operation
+        def get_security_by_name(self, file_name):
+            try:
+                name = windows_path_to_media_name(file_name)
+            except ValueError as exc:
+                raise NTStatusObjectNameNotFound() from exc
+            if name is not None:
+                self._ensure_file_unlocked(name)
+                attributes = FILE_ATTRIBUTE.FILE_ATTRIBUTE_ARCHIVE
+            else:
+                attributes = FILE_ATTRIBUTE.FILE_ATTRIBUTE_DIRECTORY
+            return attributes, self._default_sd.handle, self._default_sd.size
+
+        @win_operation
+        def create(
+            self,
+            file_name,
+            create_options,
+            granted_access,
+            file_attributes,
+            security_descriptor,
+            allocation_size,
+        ):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            try:
+                name = windows_path_to_media_name(file_name)
+            except ValueError as exc:
+                raise NTStatusAccessDenied() from exc
+            if name is None:
+                raise NTStatusObjectNameCollision()
+            if create_options & CREATE_FILE_CREATE_OPTIONS.FILE_DIRECTORY_FILE:
+                raise NTStatusAccessDenied()
+            if mediafs_file_exists(self.volume, name):
+                raise NTStatusObjectNameCollision()
+            # Windows may pass a large allocation hint here. The encrypted store
+            # allocates blocks lazily on actual size/write operations.
+            write_mediafs_file_bytes(self.volume, name, b"")
+            return MountedMediaContext(name)
+
+        @win_operation
+        def open(self, file_name, create_options, granted_access):
+            try:
+                name = windows_path_to_media_name(file_name)
+            except ValueError as exc:
+                raise NTStatusObjectNameNotFound() from exc
+            if name is not None:
+                self._ensure_file_unlocked(name)
+            return MountedMediaContext(name)
+
+        @win_operation
+        def close(self, file_context):
+            pass
+
+        @win_operation
+        def get_security(self, file_context):
+            return self._default_sd
+
+        @win_operation
+        def set_security(self, file_context, security_information, modification_descriptor):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+
+        @win_operation
+        def get_file_info(self, file_context):
+            return self._file_info_unlocked(file_context.name)
+
+        @win_operation
+        def set_basic_info(
+            self,
+            file_context,
+            file_attributes,
+            creation_time,
+            last_access_time,
+            last_write_time,
+            change_time,
+            file_info,
+        ) -> dict:
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            return self._file_info_unlocked(file_context.name)
+
+        @win_operation
+        def set_file_size(self, file_context, new_size, set_allocation_size):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            if file_context.is_root:
+                raise NTStatusAccessDenied()
+            resize_mediafs_file(self.volume, file_context.name, new_size)
+
+        @win_operation
+        def can_delete(self, file_context, file_name):
+            if file_context.is_root:
+                metadata = self._metadata_unlocked()
+                if metadata["files"]:
+                    raise NTStatusDirectoryNotEmpty()
+
+        @win_operation
+        def read_directory(self, file_context, marker):
+            if not file_context.is_root:
+                raise NTStatusNotADirectory()
+            entries = [
+                {"file_name": ".", **self._file_info_unlocked(None)},
+                {"file_name": "..", **self._file_info_unlocked(None)},
+            ]
+            metadata = self._metadata_unlocked()
+            for name in metadata["files"]:
+                entries.append({"file_name": name, **self._file_info_unlocked(name)})
+            entries = sorted(entries, key=lambda item: item["file_name"])
+            if marker is None:
+                return entries
+            for index, entry in enumerate(entries):
+                if entry["file_name"] == marker:
+                    return entries[index + 1 :]
+            return []
+
+        @win_operation
+        def get_dir_info_by_name(self, file_context, file_name):
+            if not file_context.is_root:
+                raise NTStatusNotADirectory()
+            name = validate_mediafs_name(file_name)
+            return {"file_name": name, **self._file_info_unlocked(name)}
+
+        @win_operation
+        def read(self, file_context, offset, length):
+            if file_context.is_root:
+                raise NTStatusAccessDenied()
+            data = slice_mediafs_file(self.volume, file_context.name, offset, length)
+            if not data and length and offset >= self._file_info_unlocked(file_context.name)["file_size"]:
+                raise NTStatusEndOfFile()
+            return data
+
+        @win_operation
+        def write(self, file_context, buffer, offset, write_to_end_of_file, constrained_io):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            if file_context.is_root:
+                raise NTStatusAccessDenied()
+            if constrained_io:
+                size = self._file_info_unlocked(file_context.name)["file_size"]
+                if offset >= size:
+                    return 0
+                buffer = buffer[: max(0, min(len(buffer), size - offset))]
+            return patch_mediafs_file(
+                self.volume,
+                file_context.name,
+                bytes(buffer),
+                offset,
+                write_to_end_of_file=write_to_end_of_file,
+            )
+
+        @win_operation
+        def cleanup(self, file_context, file_name, flags):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            if file_context.is_root:
+                return
+            fsp_cleanup_delete = 0x01
+            if flags & fsp_cleanup_delete:
+                try:
+                    remove_mediafs_file(self.volume, file_context.name)
+                except ValueError:
+                    raise NTStatusObjectNameNotFound()
+
+        @win_operation
+        def overwrite(
+            self,
+            file_context,
+            file_attributes,
+            replace_file_attributes,
+            allocation_size,
+        ):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            if file_context.is_root:
+                raise NTStatusAccessDenied()
+            write_mediafs_file_bytes(self.volume, file_context.name, b"\0" * allocation_size)
+
+        @win_operation
+        def rename(self, file_context, file_name, new_file_name, replace_if_exists):
+            if self.read_only:
+                raise NTStatusMediaWriteProtected()
+            if file_context.is_root:
+                raise NTStatusAccessDenied()
+            try:
+                old_name = windows_path_to_media_name(file_name)
+                new_name = windows_path_to_media_name(new_file_name)
+                if old_name is None or new_name is None:
+                    raise ValueError("cannot rename root")
+                rename_mediafs_file(self.volume, old_name, new_name, replace_if_exists)
+                file_context.name = new_name
+            except ValueError as exc:
+                raise NTStatusAccessDenied() from exc
+
+        @win_operation
+        def flush(self, file_context):
+            self.volume.store.flush()
+
+    mount_path = Path(mountpoint)
+    is_drive = mount_path.parent == mount_path
+    reject_irp_prior_to_transact0 = not is_drive
+    operations = MediaFileSystemOperations()
+    return FileSystem(
+        str(mount_path),
+        operations,
+        sector_size=512,
+        sectors_per_allocation_unit=8,
+        volume_creation_time=filetime_now(),
+        volume_serial_number=0,
+        file_info_timeout=1000,
+        case_sensitive_search=0,
+        case_preserved_names=1,
+        unicode_on_disk=1,
+        persistent_acls=1,
+        post_cleanup_when_modified_only=1,
+        um_file_context_is_user_context2=1,
+        file_system_name="MediaFS",
+        debug=debug,
+        reject_irp_prior_to_transact0=reject_irp_prior_to_transact0,
+    )
 
 
 def read_flac_metadata(path: Path) -> tuple[list[FlacMetadataBlock], int]:
@@ -1451,6 +1974,47 @@ def fs_rm_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def mount_command(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+
+    try:
+        password = prompt_password(confirm=False)
+        fs = create_media_file_system(
+            args.mountpoint,
+            folder,
+            password,
+            label=args.label,
+            recursive=args.recursive,
+            block_size=args.block_size,
+            verbose=args.verbose,
+            debug=args.debug,
+        )
+    except ImportError as exc:
+        raise SystemExit(
+            "winfspy is required for mounting; install WinFsp and the Python winfspy package"
+        ) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    try:
+        print(f"Starting MediaFS from {folder}")
+        fs.start()
+        print(f"Mounted at {args.mountpoint}. Press Enter or Ctrl+C to stop.")
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+    finally:
+        print("Stopping MediaFS")
+        fs.stop()
+        print("MediaFS stopped")
+    return 0
+
+
 def add_volume_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("folder", help="folder containing prepared carrier files")
     parser.add_argument(
@@ -1609,6 +2173,40 @@ def build_parser() -> argparse.ArgumentParser:
     add_volume_arguments(fs_rm)
     fs_rm.add_argument("name", help="flat MediaFS file name to remove")
     fs_rm.set_defaults(func=fs_rm_command)
+
+    mount = subparsers.add_parser(
+        "mount",
+        help="mount the encrypted flat filesystem through WinFsp",
+    )
+    mount.add_argument("folder", help="folder containing prepared carrier files")
+    mount.add_argument("mountpoint", help="drive or directory mount point, e.g. X:")
+    mount.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    mount.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size, default 4096",
+    )
+    mount.add_argument(
+        "--label",
+        default=DEFAULT_VOLUME_LABEL,
+        help="mounted volume label",
+    )
+    mount.add_argument(
+        "--verbose",
+        action="store_true",
+        help="enable WinFsp operation logging",
+    )
+    mount.add_argument(
+        "--debug",
+        action="store_true",
+        help="enable WinFsp debug logging",
+    )
+    mount.set_defaults(func=mount_command)
 
     return parser
 
