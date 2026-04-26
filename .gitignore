@@ -2,5 +2,4 @@ videos/
 blobfs.py
 plan.md
 project.md
- __pycache__/* 
-__pycache__/mediafs.cpython-313.pyc
+__pycache__/* 

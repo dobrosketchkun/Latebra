@@ -8,10 +8,18 @@ media preparation, span discovery, and capacity-estimation layers.
 from __future__ import annotations
 
 import argparse
+import getpass
+import hashlib
+import hmac
+import json
 import os
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 
 MIB = 1024 * 1024
@@ -20,6 +28,16 @@ FLAC_METADATA_HEADER_SIZE = 4
 FLAC_MAX_METADATA_BLOCK_SIZE = 0xFFFFFF
 DEFAULT_BLOCK_SIZE = 4096
 COPY_BUFFER_SIZE = 1024 * 1024
+CRYPTO_MAGIC = b"MFSCRYPT"
+CRYPTO_FORMAT_VERSION = 1
+CRYPTO_HEADER_LENGTH_SIZE = 2
+AEAD_TAG_SIZE = 16
+NONCE_SIZE = 12
+SUPERBLOCK_BLOCK_INDEX = 0
+SCRYPT_N = 2**15
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_MAXMEM = 256 * MIB
 
 VIDEO_EXTENSIONS = {
     ".3gp",
@@ -88,6 +106,18 @@ class CarrierIdentity:
     path: Path
     size: int
     marker: str
+
+
+@dataclass(frozen=True)
+class CryptoKeys:
+    aead_key: bytes
+    nonce_key: bytes
+
+
+@dataclass(frozen=True)
+class EncryptedBlock:
+    public_header: dict
+    ciphertext: bytes
 
 
 class SpanStore:
@@ -311,6 +341,223 @@ def parse_size(value: str) -> int:
     if size <= 0:
         raise argparse.ArgumentTypeError("size must be greater than zero")
     return size
+
+
+def require_crypto_backend() -> None:
+    return None
+
+
+def prompt_password(confirm: bool = False) -> str:
+    password = getpass.getpass("Password: ")
+    if not password:
+        raise ValueError("password must not be empty")
+    if confirm:
+        repeated = getpass.getpass("Confirm password: ")
+        if not hmac.compare_digest(password, repeated):
+            raise ValueError("passwords do not match")
+    return password
+
+
+def compact_json(data: dict) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def load_compact_json(data: bytes) -> dict:
+    return json.loads(data.decode("utf-8"))
+
+
+def derive_crypto_keys(
+    password: str,
+    salt: bytes,
+    n: int = SCRYPT_N,
+    r: int = SCRYPT_R,
+    p: int = SCRYPT_P,
+) -> CryptoKeys:
+    key_material = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        dklen=64,
+        maxmem=SCRYPT_MAXMEM,
+    )
+    return CryptoKeys(aead_key=key_material[:32], nonce_key=key_material[32:])
+
+
+def derive_block_nonce(keys: CryptoKeys, volume_id: bytes, block_index: int) -> bytes:
+    message = volume_id + block_index.to_bytes(8, "big")
+    return hmac.new(keys.nonce_key, message, hashlib.sha256).digest()[:NONCE_SIZE]
+
+
+def encrypt_payload(
+    plaintext: bytes,
+    keys: CryptoKeys,
+    volume_id: bytes,
+    block_index: int,
+    associated_data: bytes,
+) -> bytes:
+    require_crypto_backend()
+    nonce = derive_block_nonce(keys, volume_id, block_index)
+    return ChaCha20Poly1305(keys.aead_key).encrypt(nonce, plaintext, associated_data)
+
+
+def decrypt_payload(
+    ciphertext: bytes,
+    keys: CryptoKeys,
+    volume_id: bytes,
+    block_index: int,
+    associated_data: bytes,
+) -> bytes:
+    require_crypto_backend()
+    nonce = derive_block_nonce(keys, volume_id, block_index)
+    return ChaCha20Poly1305(keys.aead_key).decrypt(nonce, ciphertext, associated_data)
+
+
+def build_superblock_plaintext(label: str, store: SpanStore) -> bytes:
+    superblock = {
+        "version": CRYPTO_FORMAT_VERSION,
+        "label": label,
+        "block_size": store.block_size,
+        "raw_span_bytes": store.total_size,
+        "usable_bytes": store.usable_size,
+        "block_count": store.block_count,
+        "first_data_block": 1,
+        "carrier_count": len({span.file_path.resolve() for span in store.spans}),
+        "span_count": len(store.spans),
+    }
+    return compact_json(superblock)
+
+
+def pack_encrypted_block(
+    public_header: dict,
+    plaintext: bytes,
+    password: str,
+    block_size: int,
+    block_index: int,
+) -> bytes:
+    public_header = dict(public_header)
+    public_header["version"] = CRYPTO_FORMAT_VERSION
+    public_header_bytes = compact_json(public_header)
+
+    header_prefix = CRYPTO_MAGIC + len(public_header_bytes).to_bytes(
+        CRYPTO_HEADER_LENGTH_SIZE,
+        "big",
+    )
+    associated_data = header_prefix + public_header_bytes
+    ciphertext_length = block_size - len(associated_data)
+    if ciphertext_length <= AEAD_TAG_SIZE:
+        raise ValueError("block size is too small for encrypted metadata")
+
+    plaintext_capacity = ciphertext_length - AEAD_TAG_SIZE
+    if len(plaintext) > plaintext_capacity:
+        raise ValueError("metadata does not fit in one encrypted block")
+
+    salt = bytes.fromhex(public_header["salt"])
+    volume_id = bytes.fromhex(public_header["volume_id"])
+    keys = derive_crypto_keys(
+        password,
+        salt,
+        n=public_header["kdf"]["n"],
+        r=public_header["kdf"]["r"],
+        p=public_header["kdf"]["p"],
+    )
+    padded_plaintext = plaintext + b"\0" * (plaintext_capacity - len(plaintext))
+    ciphertext = encrypt_payload(
+        padded_plaintext,
+        keys,
+        volume_id,
+        block_index,
+        associated_data,
+    )
+    encrypted_block = associated_data + ciphertext
+    if len(encrypted_block) != block_size:
+        raise ValueError("encrypted block size mismatch")
+    return encrypted_block
+
+
+def unpack_encrypted_block(
+    encrypted_block: bytes,
+    password: str,
+    block_index: int,
+) -> tuple[dict, bytes]:
+    if len(encrypted_block) <= len(CRYPTO_MAGIC) + CRYPTO_HEADER_LENGTH_SIZE:
+        raise ValueError("encrypted block is too small")
+    if not encrypted_block.startswith(CRYPTO_MAGIC):
+        raise ValueError("encrypted superblock magic not found")
+
+    header_length_start = len(CRYPTO_MAGIC)
+    header_length_end = header_length_start + CRYPTO_HEADER_LENGTH_SIZE
+    public_header_length = int.from_bytes(
+        encrypted_block[header_length_start:header_length_end],
+        "big",
+    )
+    public_header_start = header_length_end
+    public_header_end = public_header_start + public_header_length
+    if public_header_end >= len(encrypted_block):
+        raise ValueError("encrypted superblock header is invalid")
+
+    associated_data = encrypted_block[:public_header_end]
+    public_header = load_compact_json(encrypted_block[public_header_start:public_header_end])
+    ciphertext = encrypted_block[public_header_end:]
+    salt = bytes.fromhex(public_header["salt"])
+    volume_id = bytes.fromhex(public_header["volume_id"])
+    keys = derive_crypto_keys(
+        password,
+        salt,
+        n=public_header["kdf"]["n"],
+        r=public_header["kdf"]["r"],
+        p=public_header["kdf"]["p"],
+    )
+
+    try:
+        plaintext = decrypt_payload(
+            ciphertext,
+            keys,
+            volume_id,
+            block_index,
+            associated_data,
+        )
+    except Exception as exc:
+        if isinstance(exc, InvalidTag):
+            raise ValueError("wrong password or corrupted encrypted superblock") from exc
+        raise
+
+    return public_header, plaintext.rstrip(b"\0")
+
+
+def create_encrypted_superblock(store: SpanStore, label: str, password: str) -> bytes:
+    if store.block_count < 1:
+        raise ValueError("span store has no usable blocks")
+
+    public_header = {
+        "kdf": {
+            "name": "scrypt",
+            "n": SCRYPT_N,
+            "r": SCRYPT_R,
+            "p": SCRYPT_P,
+        },
+        "salt": secrets.token_bytes(16).hex(),
+        "volume_id": secrets.token_bytes(16).hex(),
+        "aead": "ChaCha20-Poly1305",
+    }
+    return pack_encrypted_block(
+        public_header,
+        build_superblock_plaintext(label, store),
+        password,
+        store.block_size,
+        SUPERBLOCK_BLOCK_INDEX,
+    )
+
+
+def decrypt_superblock(store: SpanStore, password: str) -> tuple[dict, dict]:
+    encrypted_block = store.read_block(SUPERBLOCK_BLOCK_INDEX)
+    public_header, plaintext = unpack_encrypted_block(
+        encrypted_block,
+        password,
+        SUPERBLOCK_BLOCK_INDEX,
+    )
+    return public_header, load_compact_json(plaintext)
 
 
 def read_flac_metadata(path: Path) -> tuple[list[FlacMetadataBlock], int]:
@@ -695,6 +942,10 @@ def discover_existing_spans(folder: Path, recursive: bool) -> tuple[Span, ...]:
     return tuple(sorted(spans, key=lambda span: (str(span.file_path).lower(), span.offset)))
 
 
+def open_span_store(folder: Path, recursive: bool, block_size: int) -> SpanStore:
+    return SpanStore(discover_existing_spans(folder, recursive), block_size=block_size)
+
+
 def format_bytes(size: int) -> str:
     if size >= GIB:
         return f"{size / GIB:.2f} GiB"
@@ -840,6 +1091,66 @@ def span_info_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def crypto_format_command(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+    if not args.yes:
+        raise SystemExit(
+            "crypto-format writes encrypted metadata into logical block 0; "
+            "rerun with --yes to confirm"
+        )
+
+    try:
+        store = open_span_store(folder, args.recursive, args.block_size)
+        password = prompt_password(confirm=True)
+        encrypted_superblock = create_encrypted_superblock(store, args.label, password)
+        store.write_block(SUPERBLOCK_BLOCK_INDEX, encrypted_superblock)
+        store.flush()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Formatted encrypted MediaFS metadata")
+    print(f"Folder: {format_path(folder)}")
+    print(f"Label: {args.label}")
+    print(f"Block size: {format_bytes(store.block_size)}")
+    print(f"Usable bytes: {format_bytes(store.usable_size)}")
+    print(f"Logical blocks: {store.block_count}")
+    print("Superblock: logical block 0")
+    return 0
+
+
+def crypto_open_command(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+
+    try:
+        store = open_span_store(folder, args.recursive, args.block_size)
+        password = prompt_password(confirm=False)
+        public_header, superblock = decrypt_superblock(store, password)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Opened encrypted MediaFS metadata")
+    print(f"Folder: {format_path(folder)}")
+    print(f"Label: {superblock['label']}")
+    print(f"Format version: {superblock['version']}")
+    print(f"AEAD: {public_header['aead']}")
+    print(f"KDF: {public_header['kdf']['name']}")
+    print(f"Block size: {format_bytes(superblock['block_size'])}")
+    print(f"Usable bytes: {format_bytes(superblock['usable_bytes'])}")
+    print(f"Logical blocks: {superblock['block_count']}")
+    print(f"First data block: {superblock['first_data_block']}")
+    print(f"Spans at format time: {superblock['span_count']}")
+    print(f"Carriers at format time: {superblock['carrier_count']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mediafs",
@@ -901,6 +1212,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="logical block size, default 4096",
     )
     span_info.set_defaults(func=span_info_command)
+
+    crypto_format = subparsers.add_parser(
+        "crypto-format",
+        help="write encrypted authenticated metadata into logical block 0",
+    )
+    crypto_format.add_argument("folder", help="folder containing prepared carrier files")
+    crypto_format.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    crypto_format.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size, default 4096",
+    )
+    crypto_format.add_argument(
+        "--label",
+        default="MediaFS",
+        help="encrypted volume label",
+    )
+    crypto_format.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm writing encrypted metadata into the first logical block",
+    )
+    crypto_format.set_defaults(func=crypto_format_command)
+
+    crypto_open = subparsers.add_parser(
+        "crypto-open",
+        help="decrypt and authenticate the encrypted metadata superblock",
+    )
+    crypto_open.add_argument("folder", help="folder containing prepared carrier files")
+    crypto_open.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    crypto_open.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size, default 4096",
+    )
+    crypto_open.set_defaults(func=crypto_open_command)
 
     return parser
 
