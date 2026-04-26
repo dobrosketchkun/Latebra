@@ -14,6 +14,7 @@ import hmac
 import json
 import os
 import secrets
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -34,6 +35,9 @@ CRYPTO_HEADER_LENGTH_SIZE = 2
 AEAD_TAG_SIZE = 16
 NONCE_SIZE = 12
 SUPERBLOCK_BLOCK_INDEX = 0
+FS_METADATA_BLOCK_INDEX = 1
+FIRST_DATA_BLOCK_INDEX = 2
+FS_FORMAT_VERSION = 1
 SCRYPT_N = 2**15
 SCRYPT_R = 8
 SCRYPT_P = 1
@@ -118,6 +122,19 @@ class CryptoKeys:
 class EncryptedBlock:
     public_header: dict
     ciphertext: bytes
+
+
+@dataclass(frozen=True)
+class EncryptedVolume:
+    store: SpanStore
+    public_header: dict
+    superblock: dict
+    keys: CryptoKeys
+    volume_id: bytes
+
+    @property
+    def plaintext_block_size(self) -> int:
+        return self.store.block_size - AEAD_TAG_SIZE
 
 
 class SpanStore:
@@ -422,7 +439,9 @@ def build_superblock_plaintext(label: str, store: SpanStore) -> bytes:
         "raw_span_bytes": store.total_size,
         "usable_bytes": store.usable_size,
         "block_count": store.block_count,
-        "first_data_block": 1,
+        "metadata_block": FS_METADATA_BLOCK_INDEX,
+        "first_data_block": FIRST_DATA_BLOCK_INDEX,
+        "plaintext_block_size": store.block_size - AEAD_TAG_SIZE,
         "carrier_count": len({span.file_path.resolve() for span in store.spans}),
         "span_count": len(store.spans),
     }
@@ -527,8 +546,8 @@ def unpack_encrypted_block(
 
 
 def create_encrypted_superblock(store: SpanStore, label: str, password: str) -> bytes:
-    if store.block_count < 1:
-        raise ValueError("span store has no usable blocks")
+    if store.block_count <= FIRST_DATA_BLOCK_INDEX:
+        raise ValueError("span store does not have enough usable blocks")
 
     public_header = {
         "kdf": {
@@ -558,6 +577,205 @@ def decrypt_superblock(store: SpanStore, password: str) -> tuple[dict, dict]:
         SUPERBLOCK_BLOCK_INDEX,
     )
     return public_header, load_compact_json(plaintext)
+
+
+def open_encrypted_volume(store: SpanStore, password: str) -> EncryptedVolume:
+    encrypted_block = store.read_block(SUPERBLOCK_BLOCK_INDEX)
+    public_header, plaintext = unpack_encrypted_block(
+        encrypted_block,
+        password,
+        SUPERBLOCK_BLOCK_INDEX,
+    )
+    superblock = load_compact_json(plaintext)
+    salt = bytes.fromhex(public_header["salt"])
+    volume_id = bytes.fromhex(public_header["volume_id"])
+    keys = derive_crypto_keys(
+        password,
+        salt,
+        n=public_header["kdf"]["n"],
+        r=public_header["kdf"]["r"],
+        p=public_header["kdf"]["p"],
+    )
+    return EncryptedVolume(
+        store=store,
+        public_header=public_header,
+        superblock=superblock,
+        keys=keys,
+        volume_id=volume_id,
+    )
+
+
+def encrypted_block_associated_data(volume: EncryptedVolume, block_index: int) -> bytes:
+    return b"MFSBLOCK" + volume.volume_id + block_index.to_bytes(8, "big")
+
+
+def encrypt_volume_block(
+    volume: EncryptedVolume,
+    block_index: int,
+    plaintext: bytes,
+) -> bytes:
+    if len(plaintext) > volume.plaintext_block_size:
+        raise ValueError("plaintext block is too large")
+    padded_plaintext = plaintext + b"\0" * (volume.plaintext_block_size - len(plaintext))
+    return encrypt_payload(
+        padded_plaintext,
+        volume.keys,
+        volume.volume_id,
+        block_index,
+        encrypted_block_associated_data(volume, block_index),
+    )
+
+
+def decrypt_volume_block(volume: EncryptedVolume, block_index: int) -> bytes:
+    ciphertext = volume.store.read_block(block_index)
+    try:
+        return decrypt_payload(
+            ciphertext,
+            volume.keys,
+            volume.volume_id,
+            block_index,
+            encrypted_block_associated_data(volume, block_index),
+        )
+    except InvalidTag as exc:
+        raise ValueError(f"wrong password or corrupted encrypted block {block_index}") from exc
+
+
+def write_volume_block(
+    volume: EncryptedVolume,
+    block_index: int,
+    plaintext: bytes,
+) -> None:
+    volume.store.write_block(block_index, encrypt_volume_block(volume, block_index, plaintext))
+
+
+def empty_fs_metadata(volume: EncryptedVolume) -> dict:
+    return {
+        "version": FS_FORMAT_VERSION,
+        "created_at": int(time.time()),
+        "files": {},
+        "plaintext_block_size": volume.plaintext_block_size,
+        "first_data_block": volume.superblock["first_data_block"],
+    }
+
+
+def load_fs_metadata(volume: EncryptedVolume) -> dict:
+    plaintext = decrypt_volume_block(volume, volume.superblock["metadata_block"])
+    metadata = load_compact_json(plaintext.rstrip(b"\0"))
+    if metadata.get("version") != FS_FORMAT_VERSION:
+        raise ValueError(f"unsupported filesystem metadata version: {metadata.get('version')!r}")
+    return metadata
+
+
+def save_fs_metadata(volume: EncryptedVolume, metadata: dict) -> None:
+    encoded = compact_json(metadata)
+    if len(encoded) > volume.plaintext_block_size:
+        raise ValueError("filesystem metadata no longer fits in one block")
+    write_volume_block(volume, volume.superblock["metadata_block"], encoded)
+
+
+def format_minimal_filesystem(volume: EncryptedVolume) -> None:
+    save_fs_metadata(volume, empty_fs_metadata(volume))
+
+
+def validate_mediafs_name(name: str) -> str:
+    normalized = name.strip().replace("\\", "/")
+    if not normalized:
+        raise ValueError("file name must not be empty")
+    if normalized in {".", ".."}:
+        raise ValueError("reserved file name")
+    if "/" in normalized:
+        raise ValueError("phase 5 filesystem is flat; nested paths are not supported yet")
+    return normalized
+
+
+def used_data_blocks(metadata: dict) -> set[int]:
+    used: set[int] = set()
+    for entry in metadata["files"].values():
+        used.update(entry["blocks"])
+    return used
+
+
+def allocate_data_blocks(volume: EncryptedVolume, metadata: dict, count: int) -> list[int]:
+    if count < 0:
+        raise ValueError("block count must not be negative")
+    used = used_data_blocks(metadata)
+    blocks: list[int] = []
+    for block_index in range(volume.superblock["first_data_block"], volume.superblock["block_count"]):
+        if block_index in used:
+            continue
+        blocks.append(block_index)
+        if len(blocks) == count:
+            return blocks
+    raise ValueError("not enough free blocks")
+
+
+def put_mediafs_file(volume: EncryptedVolume, source_path: Path, name: str) -> dict:
+    name = validate_mediafs_name(name)
+    if not source_path.exists() or not source_path.is_file():
+        raise ValueError(f"source file does not exist: {source_path}")
+
+    metadata = load_fs_metadata(volume)
+    if name in metadata["files"]:
+        raise ValueError(f"file already exists: {name}")
+
+    file_size = source_path.stat().st_size
+    block_count = (file_size + volume.plaintext_block_size - 1) // volume.plaintext_block_size
+    blocks = allocate_data_blocks(volume, metadata, block_count)
+
+    with source_path.open("rb") as source:
+        for block_index in blocks:
+            chunk = source.read(volume.plaintext_block_size)
+            write_volume_block(volume, block_index, chunk)
+
+    entry = {
+        "size": file_size,
+        "blocks": blocks,
+        "created_at": int(time.time()),
+        "updated_at": int(time.time()),
+    }
+    metadata["files"][name] = entry
+    save_fs_metadata(volume, metadata)
+    volume.store.flush()
+    return entry
+
+
+def get_mediafs_file(volume: EncryptedVolume, name: str, output_path: Path) -> dict:
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        entry = metadata["files"][name]
+    except KeyError as exc:
+        raise ValueError(f"file not found: {name}") from exc
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    remaining = entry["size"]
+    with output_path.open("wb") as output:
+        for block_index in entry["blocks"]:
+            plaintext = decrypt_volume_block(volume, block_index)
+            chunk = plaintext[: min(remaining, volume.plaintext_block_size)]
+            output.write(chunk)
+            remaining -= len(chunk)
+            if remaining == 0:
+                break
+    return entry
+
+
+def remove_mediafs_file(volume: EncryptedVolume, name: str) -> dict:
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        entry = metadata["files"].pop(name)
+    except KeyError as exc:
+        raise ValueError(f"file not found: {name}") from exc
+    save_fs_metadata(volume, metadata)
+    volume.store.flush()
+    return entry
+
+
+def list_mediafs_files(volume: EncryptedVolume) -> dict:
+    return load_fs_metadata(volume)
 
 
 def read_flac_metadata(path: Path) -> tuple[list[FlacMetadataBlock], int]:
@@ -1108,6 +1326,8 @@ def crypto_format_command(args: argparse.Namespace) -> int:
         password = prompt_password(confirm=True)
         encrypted_superblock = create_encrypted_superblock(store, args.label, password)
         store.write_block(SUPERBLOCK_BLOCK_INDEX, encrypted_superblock)
+        volume = open_encrypted_volume(store, password)
+        format_minimal_filesystem(volume)
         store.flush()
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -1119,6 +1339,8 @@ def crypto_format_command(args: argparse.Namespace) -> int:
     print(f"Usable bytes: {format_bytes(store.usable_size)}")
     print(f"Logical blocks: {store.block_count}")
     print("Superblock: logical block 0")
+    print("Filesystem metadata: logical block 1")
+    print(f"First data block: {FIRST_DATA_BLOCK_INDEX}")
     return 0
 
 
@@ -1149,6 +1371,99 @@ def crypto_open_command(args: argparse.Namespace) -> int:
     print(f"Spans at format time: {superblock['span_count']}")
     print(f"Carriers at format time: {superblock['carrier_count']}")
     return 0
+
+
+def open_volume_from_args(args: argparse.Namespace) -> EncryptedVolume:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+    store = open_span_store(folder, args.recursive, args.block_size)
+    password = prompt_password(confirm=False)
+    return open_encrypted_volume(store, password)
+
+
+def fs_ls_command(args: argparse.Namespace) -> int:
+    try:
+        volume = open_volume_from_args(args)
+        metadata = list_mediafs_files(volume)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    files = metadata["files"]
+    print("MediaFS files")
+    print(f"Count: {len(files)}")
+    if not files:
+        print("  (empty)")
+        return 0
+
+    for name in sorted(files):
+        entry = files[name]
+        print(
+            f"  {name}  size={format_bytes(entry['size'])}  "
+            f"blocks={len(entry['blocks'])}"
+        )
+    return 0
+
+
+def fs_put_command(args: argparse.Namespace) -> int:
+    source_path = Path(args.source).expanduser().resolve()
+    name = args.name or source_path.name
+    try:
+        volume = open_volume_from_args(args)
+        entry = put_mediafs_file(volume, source_path, name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Stored file in MediaFS")
+    print(f"Name: {validate_mediafs_name(name)}")
+    print(f"Size: {format_bytes(entry['size'])}")
+    print(f"Blocks: {len(entry['blocks'])}")
+    return 0
+
+
+def fs_get_command(args: argparse.Namespace) -> int:
+    output_path = Path(args.output).expanduser().resolve()
+    try:
+        volume = open_volume_from_args(args)
+        entry = get_mediafs_file(volume, args.name, output_path)
+    except (OSError, RuntimeError, ValueError, FileExistsError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Extracted file from MediaFS")
+    print(f"Name: {validate_mediafs_name(args.name)}")
+    print(f"Output: {format_path(output_path)}")
+    print(f"Size: {format_bytes(entry['size'])}")
+    return 0
+
+
+def fs_rm_command(args: argparse.Namespace) -> int:
+    try:
+        volume = open_volume_from_args(args)
+        entry = remove_mediafs_file(volume, args.name)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Removed file from MediaFS")
+    print(f"Name: {validate_mediafs_name(args.name)}")
+    print(f"Freed blocks: {len(entry['blocks'])}")
+    return 0
+
+
+def add_volume_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("folder", help="folder containing prepared carrier files")
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size, default 4096",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1258,6 +1573,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="logical block size, default 4096",
     )
     crypto_open.set_defaults(func=crypto_open_command)
+
+    fs_ls = subparsers.add_parser(
+        "fs-ls",
+        help="list files stored in the encrypted minimal filesystem",
+    )
+    add_volume_arguments(fs_ls)
+    fs_ls.set_defaults(func=fs_ls_command)
+
+    fs_put = subparsers.add_parser(
+        "fs-put",
+        help="store a host file in the encrypted minimal filesystem",
+    )
+    add_volume_arguments(fs_put)
+    fs_put.add_argument("source", help="host file to store")
+    fs_put.add_argument(
+        "--name",
+        help="flat MediaFS file name; defaults to the source file name",
+    )
+    fs_put.set_defaults(func=fs_put_command)
+
+    fs_get = subparsers.add_parser(
+        "fs-get",
+        help="extract a file from the encrypted minimal filesystem",
+    )
+    add_volume_arguments(fs_get)
+    fs_get.add_argument("name", help="flat MediaFS file name to extract")
+    fs_get.add_argument("output", help="new host output file to create")
+    fs_get.set_defaults(func=fs_get_command)
+
+    fs_rm = subparsers.add_parser(
+        "fs-rm",
+        help="remove a file from the encrypted minimal filesystem",
+    )
+    add_volume_arguments(fs_rm)
+    fs_rm.add_argument("name", help="flat MediaFS file name to remove")
+    fs_rm.set_defaults(func=fs_rm_command)
 
     return parser
 
