@@ -15,6 +15,9 @@ from typing import Iterable
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
+FLAC_METADATA_HEADER_SIZE = 4
+FLAC_MAX_METADATA_BLOCK_SIZE = 0xFFFFFF
+COPY_BUFFER_SIZE = 1024 * 1024
 
 VIDEO_EXTENSIONS = {
     ".3gp",
@@ -69,6 +72,12 @@ class Span:
     length: int
     carrier_type: str
     carrier_id: str
+
+
+@dataclass(frozen=True)
+class FlacMetadataBlock:
+    block_type: int
+    payload: bytes
 
 
 @dataclass(frozen=True)
@@ -144,6 +153,166 @@ def discover_media(folder: Path, recursive: bool) -> tuple[list[MediaFile], list
     return media_files, unknown_files
 
 
+def parse_size(value: str) -> int:
+    raw = value.strip()
+    if not raw:
+        raise argparse.ArgumentTypeError("size must not be empty")
+
+    index = 0
+    while index < len(raw) and (raw[index].isdigit() or raw[index] == "."):
+        index += 1
+
+    number_text = raw[:index]
+    unit_text = raw[index:].strip().lower().replace(" ", "")
+    if not number_text:
+        raise argparse.ArgumentTypeError(f"missing size number: {value!r}")
+
+    try:
+        number = float(number_text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid size number: {value!r}") from exc
+
+    units = {
+        "": 1,
+        "b": 1,
+        "k": 1024,
+        "kb": 1024,
+        "kib": 1024,
+        "m": MIB,
+        "mb": MIB,
+        "mib": MIB,
+        "g": GIB,
+        "gb": GIB,
+        "gib": GIB,
+    }
+    try:
+        multiplier = units[unit_text]
+    except KeyError as exc:
+        raise argparse.ArgumentTypeError(f"unknown size unit: {unit_text!r}") from exc
+
+    size = int(number * multiplier)
+    if size <= 0:
+        raise argparse.ArgumentTypeError("size must be greater than zero")
+    return size
+
+
+def read_flac_metadata(path: Path) -> tuple[list[FlacMetadataBlock], int]:
+    blocks: list[FlacMetadataBlock] = []
+
+    with path.open("rb") as handle:
+        if handle.read(4) != b"fLaC":
+            raise ValueError(f"not a native FLAC file: {path}")
+
+        while True:
+            header = handle.read(FLAC_METADATA_HEADER_SIZE)
+            if len(header) != FLAC_METADATA_HEADER_SIZE:
+                raise ValueError(f"truncated FLAC metadata: {path}")
+
+            is_last = bool(header[0] & 0x80)
+            block_type = header[0] & 0x7F
+            block_length = int.from_bytes(header[1:4], "big")
+            payload = handle.read(block_length)
+            if len(payload) != block_length:
+                raise ValueError(f"truncated FLAC metadata block: {path}")
+
+            blocks.append(FlacMetadataBlock(block_type=block_type, payload=payload))
+            if is_last:
+                return blocks, handle.tell()
+
+
+def iter_padding_block_lengths(total_size: int) -> Iterable[int]:
+    remaining = total_size
+    while remaining:
+        block_size = min(remaining, FLAC_MAX_METADATA_BLOCK_SIZE)
+        yield block_size
+        remaining -= block_size
+
+
+def write_flac_metadata_block(
+    handle,
+    block_type: int,
+    payload_length: int,
+    is_last: bool,
+    payload: bytes | None = None,
+) -> None:
+    if payload_length > FLAC_MAX_METADATA_BLOCK_SIZE:
+        raise ValueError("FLAC metadata block payload is too large")
+
+    first_byte = block_type | (0x80 if is_last else 0)
+    handle.write(bytes([first_byte]))
+    handle.write(payload_length.to_bytes(3, "big"))
+
+    if payload is None:
+        remaining = payload_length
+        zero_chunk = b"\0" * min(COPY_BUFFER_SIZE, payload_length)
+        while remaining:
+            chunk_size = min(remaining, len(zero_chunk))
+            handle.write(zero_chunk[:chunk_size])
+            remaining -= chunk_size
+    else:
+        if len(payload) != payload_length:
+            raise ValueError("payload length does not match metadata header length")
+        handle.write(payload)
+
+
+def copy_stream_range(source, target, start_offset: int) -> None:
+    source.seek(start_offset)
+    while True:
+        chunk = source.read(COPY_BUFFER_SIZE)
+        if not chunk:
+            return
+        target.write(chunk)
+
+
+def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: int) -> tuple[Span, ...]:
+    """Copy a FLAC and append new legal PADDING blocks before audio frames."""
+    if input_path.resolve() == output_path.resolve():
+        raise ValueError("input and output must be different paths")
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+
+    blocks, audio_start = read_flac_metadata(input_path)
+    if not blocks:
+        raise ValueError(f"FLAC file has no metadata blocks: {input_path}")
+    if blocks[0].block_type != 0:
+        raise ValueError(f"first FLAC metadata block is not STREAMINFO: {input_path}")
+
+    padding_lengths = tuple(iter_padding_block_lengths(padding_size))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with input_path.open("rb") as source, output_path.open("wb") as target:
+        target.write(b"fLaC")
+
+        for block in blocks:
+            write_flac_metadata_block(
+                target,
+                block.block_type,
+                len(block.payload),
+                is_last=False,
+                payload=block.payload,
+            )
+
+        for index, block_length in enumerate(padding_lengths):
+            write_flac_metadata_block(
+                target,
+                1,
+                block_length,
+                is_last=index == len(padding_lengths) - 1,
+            )
+
+        copy_stream_range(source, target, audio_start)
+
+    all_spans = parse_flac_padding_spans(output_path)
+    created_spans = all_spans[-len(padding_lengths) :]
+    created_span_bytes = sum(span.length for span in created_spans)
+    if created_span_bytes != padding_size:
+        raise ValueError(
+            "created FLAC padding does not match requested size: "
+            f"{created_span_bytes} != {padding_size}"
+        )
+    return created_spans
+
+
 def parse_flac_padding_spans(path: Path) -> tuple[Span, ...]:
     """Return existing FLAC PADDING metadata blocks as fixed writable spans."""
     spans: list[Span] = []
@@ -190,12 +359,22 @@ def clamp(value: int, lower: int, upper: int) -> int:
     return max(lower, min(value, upper))
 
 
+def with_unique_name(path: Path, used_paths: set[Path]) -> Path:
+    candidate = path
+    index = 2
+    while candidate.resolve() in used_paths:
+        candidate = path.with_name(f"{path.stem} {index}{path.suffix}")
+        index += 1
+    used_paths.add(candidate.resolve())
+    return candidate
+
+
 def estimate_flac_padding_copy(media: MediaFile) -> CarrierStrategy:
     technical = clamp(media.size // 2, 64 * MIB, 2 * GIB)
     recommended = clamp(media.size // 4, 32 * MIB, 512 * MIB)
     return CarrierStrategy(
         source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem}.prepared.flac"),
+        carrier_path=media.path.with_name(f"{media.path.stem} audio master.flac"),
         name="Prepared FLAC padding copy",
         carrier_type="flac-padding",
         technical_bytes=technical,
@@ -210,7 +389,7 @@ def estimate_video_remux(media: MediaFile) -> CarrierStrategy:
     recommended = clamp(media.size // 10, 64 * MIB, 768 * MIB)
     return CarrierStrategy(
         source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem}.carrier.mkv"),
+        carrier_path=media.path.with_name(f"{media.path.stem} archive.mkv"),
         name="Conservative video remux with opaque region",
         carrier_type="mkv-void",
         technical_bytes=technical,
@@ -225,7 +404,7 @@ def estimate_video_audio_extract(media: MediaFile) -> CarrierStrategy:
     recommended = clamp(media.size // 12, 32 * MIB, 512 * MIB)
     return CarrierStrategy(
         source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem}.audio-master.flac"),
+        carrier_path=media.path.with_name(f"{media.path.stem} soundtrack.flac"),
         name="Extracted audio FLAC padding carrier",
         carrier_type="flac-padding",
         technical_bytes=technical,
@@ -240,7 +419,7 @@ def estimate_aggressive_video_proxy(media: MediaFile) -> CarrierStrategy:
     recommended = max(0, int(media.size * 0.50))
     return CarrierStrategy(
         source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem}.proxy-480p.carrier.mkv"),
+        carrier_path=media.path.with_name(f"{media.path.stem} 480p.mkv"),
         name="Aggressive low-bitrate 480p/460p proxy carrier",
         carrier_type="mkv-void",
         technical_bytes=technical,
@@ -258,7 +437,7 @@ def estimate_image_private_chunk(media: MediaFile) -> CarrierStrategy:
     recommended = clamp(media.size // 20, 1 * MIB, 8 * MIB)
     return CarrierStrategy(
         source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem}.carrier{media.path.suffix}"),
+        carrier_path=media.path.with_name(f"{media.path.stem} edited{media.path.suffix}"),
         name="Small private image chunk",
         carrier_type="image-private-chunk",
         technical_bytes=technical,
@@ -303,7 +482,29 @@ def build_strategies(media_files: list[MediaFile], mode: str) -> list[CarrierStr
         elif media.kind == "image":
             strategies.append(estimate_image_private_chunk(media))
 
-    return strategies
+    used_generated_paths = {
+        media.path.resolve() for media in media_files
+    }
+    unique_strategies: list[CarrierStrategy] = []
+    for strategy in strategies:
+        if strategy.carrier_path.resolve() == strategy.source_path.resolve():
+            unique_strategies.append(strategy)
+            continue
+        unique_strategies.append(
+            CarrierStrategy(
+                source_path=strategy.source_path,
+                carrier_path=with_unique_name(strategy.carrier_path, used_generated_paths),
+                name=strategy.name,
+                carrier_type=strategy.carrier_type,
+                technical_bytes=strategy.technical_bytes,
+                recommended_bytes=strategy.recommended_bytes,
+                tools=strategy.tools,
+                note=strategy.note,
+                spans=strategy.spans,
+            )
+        )
+
+    return unique_strategies
 
 
 def build_prepare_report(folder: Path, mode: str, recursive: bool) -> PrepareReport:
@@ -405,6 +606,34 @@ def prepare_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def flac_add_padding_command(args: argparse.Namespace) -> int:
+    input_path = Path(args.input).expanduser().resolve()
+    output_path = Path(args.output).expanduser().resolve()
+
+    if not input_path.exists():
+        raise SystemExit(f"Input FLAC does not exist: {input_path}")
+    if not input_path.is_file():
+        raise SystemExit(f"Input is not a file: {input_path}")
+
+    try:
+        spans = create_flac_padding_copy(input_path, output_path, args.padding_size)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Created FLAC padding carrier")
+    print(f"Input: {format_path(input_path)}")
+    print(f"Output: {format_path(output_path)}")
+    print(f"Requested padding: {format_bytes(args.padding_size)}")
+    print(f"Created padding spans: {len(spans)}")
+    print(f"Created padding total: {format_bytes(sum(span.length for span in spans))}")
+    for span in spans:
+        print(
+            "  - "
+            f"{span.carrier_id}: offset={span.offset}, length={format_bytes(span.length)}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mediafs",
@@ -434,6 +663,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="scan folder recursively",
     )
     prepare.set_defaults(func=prepare_command)
+
+    flac_add_padding = subparsers.add_parser(
+        "flac-add-padding",
+        help="copy a FLAC and append legal PADDING metadata blocks",
+    )
+    flac_add_padding.add_argument("input", help="source native FLAC file")
+    flac_add_padding.add_argument("output", help="new FLAC file to create")
+    flac_add_padding.add_argument(
+        "--padding-size",
+        required=True,
+        type=parse_size,
+        help="padding payload to add, e.g. 64MiB, 512MiB, 1GiB",
+    )
+    flac_add_padding.set_defaults(func=flac_add_padding_command)
 
     return parser
 
