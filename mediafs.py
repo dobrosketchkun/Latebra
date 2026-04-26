@@ -8,6 +8,7 @@ media preparation, span discovery, and capacity-estimation layers.
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -17,6 +18,7 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 FLAC_METADATA_HEADER_SIZE = 4
 FLAC_MAX_METADATA_BLOCK_SIZE = 0xFFFFFF
+DEFAULT_BLOCK_SIZE = 4096
 COPY_BUFFER_SIZE = 1024 * 1024
 
 VIDEO_EXTENSIONS = {
@@ -72,6 +74,121 @@ class Span:
     length: int
     carrier_type: str
     carrier_id: str
+
+
+@dataclass(frozen=True)
+class SpanLocation:
+    span: Span
+    span_offset: int
+    length: int
+
+
+@dataclass(frozen=True)
+class CarrierIdentity:
+    path: Path
+    size: int
+    marker: str
+
+
+class SpanStore:
+    """Expose fixed carrier spans as one logical byte/block address space."""
+
+    def __init__(self, spans: Iterable[Span], block_size: int = DEFAULT_BLOCK_SIZE):
+        if block_size <= 0:
+            raise ValueError("block size must be greater than zero")
+
+        self.spans = tuple(span for span in spans if span.length > 0)
+        self.block_size = block_size
+        self.total_size = sum(span.length for span in self.spans)
+        self.usable_size = (self.total_size // block_size) * block_size
+        self.block_count = self.usable_size // block_size
+        self.identities = tuple(capture_carrier_identity(span) for span in self.spans)
+
+    def validate(self) -> None:
+        for identity, span in zip(self.identities, self.spans):
+            current = capture_carrier_identity(span)
+            if current != identity:
+                raise ValueError(f"carrier changed since span store creation: {span.file_path}")
+
+    def locate(self, offset: int, length: int) -> tuple[SpanLocation, ...]:
+        if offset < 0:
+            raise ValueError("offset must not be negative")
+        if length < 0:
+            raise ValueError("length must not be negative")
+        if offset + length > self.usable_size:
+            raise ValueError("logical I/O extends beyond usable span store size")
+        if length == 0:
+            return ()
+
+        locations: list[SpanLocation] = []
+        remaining = length
+        logical_cursor = 0
+
+        for span in self.spans:
+            span_start = logical_cursor
+            span_end = span_start + span.length
+            logical_cursor = span_end
+
+            if offset >= span_end:
+                continue
+            if offset + remaining <= span_start:
+                break
+
+            span_offset = max(0, offset - span_start)
+            available = span.length - span_offset
+            chunk_length = min(remaining, available)
+            locations.append(
+                SpanLocation(span=span, span_offset=span_offset, length=chunk_length)
+            )
+            remaining -= chunk_length
+            offset += chunk_length
+
+            if remaining == 0:
+                return tuple(locations)
+
+        raise ValueError("span store mapping failed before satisfying I/O")
+
+    def read(self, offset: int, length: int) -> bytes:
+        self.validate()
+        chunks: list[bytes] = []
+        for location in self.locate(offset, length):
+            with location.span.file_path.open("rb") as handle:
+                handle.seek(location.span.offset + location.span_offset)
+                chunk = handle.read(location.length)
+            if len(chunk) != location.length:
+                raise OSError(f"short read from carrier: {location.span.file_path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    def write(self, offset: int, data: bytes) -> int:
+        self.validate()
+        data_offset = 0
+        for location in self.locate(offset, len(data)):
+            chunk = data[data_offset : data_offset + location.length]
+            with location.span.file_path.open("r+b") as handle:
+                handle.seek(location.span.offset + location.span_offset)
+                handle.write(chunk)
+            data_offset += location.length
+        return len(data)
+
+    def read_block(self, block_index: int) -> bytes:
+        return self.read(block_index * self.block_size, self.block_size)
+
+    def write_block(self, block_index: int, data: bytes) -> int:
+        if len(data) != self.block_size:
+            raise ValueError("block write data must exactly match block size")
+        return self.write(block_index * self.block_size, data)
+
+    def flush(self) -> None:
+        flushed: set[Path] = set()
+        for span in self.spans:
+            resolved = span.file_path.resolve()
+            if resolved in flushed:
+                continue
+            with span.file_path.open("r+b") as handle:
+                handle.flush()
+                os.fsync(handle.fileno())
+            flushed.add(resolved)
 
 
 @dataclass(frozen=True)
@@ -220,12 +337,48 @@ def read_flac_metadata(path: Path) -> tuple[list[FlacMetadataBlock], int]:
                 return blocks, handle.tell()
 
 
-def iter_padding_block_lengths(total_size: int) -> Iterable[int]:
+def capture_carrier_identity(span: Span) -> CarrierIdentity:
+    try:
+        size = span.file_path.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"cannot stat carrier: {span.file_path}") from exc
+
+    if span.offset < 0 or span.length <= 0:
+        raise ValueError(f"invalid span bounds: {span.carrier_id}")
+    if span.offset + span.length > size:
+        raise ValueError(f"span extends beyond carrier size: {span.carrier_id}")
+
+    marker = "unknown"
+    if span.carrier_type == "flac-padding":
+        try:
+            with span.file_path.open("rb") as handle:
+                marker = handle.read(4).decode("ascii", errors="replace")
+        except OSError as exc:
+            raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
+        if marker != "fLaC":
+            raise ValueError(f"FLAC padding span is not in a FLAC file: {span.file_path}")
+
+    return CarrierIdentity(path=span.file_path.resolve(), size=size, marker=marker)
+
+
+def iter_padding_block_lengths(
+    total_size: int,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+) -> Iterable[int]:
+    if block_size <= 0:
+        raise ValueError("block size must be greater than zero")
+    if total_size % block_size != 0:
+        raise ValueError("padding size must be a multiple of the logical block size")
+
+    max_aligned_block_size = (FLAC_MAX_METADATA_BLOCK_SIZE // block_size) * block_size
+    if max_aligned_block_size <= 0:
+        raise ValueError("logical block size is too large for FLAC metadata blocks")
+
     remaining = total_size
     while remaining:
-        block_size = min(remaining, FLAC_MAX_METADATA_BLOCK_SIZE)
-        yield block_size
-        remaining -= block_size
+        padding_block_size = min(remaining, max_aligned_block_size)
+        yield padding_block_size
+        remaining -= padding_block_size
 
 
 def write_flac_metadata_block(
@@ -533,6 +686,15 @@ def build_prepare_report(folder: Path, mode: str, recursive: bool) -> PrepareRep
     return report
 
 
+def discover_existing_spans(folder: Path, recursive: bool) -> tuple[Span, ...]:
+    media_files, _unknown_files = discover_media(folder, recursive)
+    spans: list[Span] = []
+    for media in media_files:
+        if media.path.suffix.lower() == ".flac":
+            spans.extend(parse_flac_padding_spans(media.path))
+    return tuple(sorted(spans, key=lambda span: (str(span.file_path).lower(), span.offset)))
+
+
 def format_bytes(size: int) -> str:
     if size >= GIB:
         return f"{size / GIB:.2f} GiB"
@@ -617,7 +779,7 @@ def flac_add_padding_command(args: argparse.Namespace) -> int:
 
     try:
         spans = create_flac_padding_copy(input_path, output_path, args.padding_size)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, FileExistsError) as exc:
         raise SystemExit(str(exc)) from exc
 
     print("Created FLAC padding carrier")
@@ -631,6 +793,50 @@ def flac_add_padding_command(args: argparse.Namespace) -> int:
             "  - "
             f"{span.carrier_id}: offset={span.offset}, length={format_bytes(span.length)}"
         )
+    return 0
+
+
+def span_info_command(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+
+    try:
+        store = SpanStore(
+            discover_existing_spans(folder, args.recursive),
+            block_size=args.block_size,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("MediaFS span store")
+    print(f"Folder: {format_path(folder)}")
+    print(f"Recursive: {'yes' if args.recursive else 'no'}")
+    print(f"Block size: {format_bytes(store.block_size)}")
+    print(f"Spans: {len(store.spans)}")
+    print(f"Raw span bytes: {format_bytes(store.total_size)}")
+    print(f"Usable bytes: {format_bytes(store.usable_size)}")
+    print(f"Logical blocks: {store.block_count}")
+
+    if not store.spans:
+        print()
+        print("No existing writable spans found.")
+        return 0
+
+    print()
+    print("Span map:")
+    logical_offset = 0
+    for index, span in enumerate(store.spans):
+        print(f"  [{index}] {span.carrier_id}")
+        print(f"      File: {format_path(span.file_path)}")
+        print(f"      Carrier offset: {span.offset}")
+        print(f"      Logical offset: {logical_offset}")
+        print(f"      Length: {format_bytes(span.length)}")
+        print(f"      Type: {span.carrier_type}")
+        logical_offset += span.length
+
     return 0
 
 
@@ -677,6 +883,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="padding payload to add, e.g. 64MiB, 512MiB, 1GiB",
     )
     flac_add_padding.set_defaults(func=flac_add_padding_command)
+
+    span_info = subparsers.add_parser(
+        "span-info",
+        help="inspect existing carrier spans as one logical block store",
+    )
+    span_info.add_argument("folder", help="folder containing prepared carrier files")
+    span_info.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    span_info.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size, default 4096",
+    )
+    span_info.set_defaults(func=span_info_command)
 
     return parser
 
