@@ -112,30 +112,6 @@ VIDEO_EXTENSIONS = {
     ".webm",
 }
 
-AUDIO_EXTENSIONS = {
-    ".aac",
-    ".aiff",
-    ".alac",
-    ".m4a",
-    ".mp3",
-    ".ogg",
-    ".opus",
-    ".rf64",
-    ".wma",
-}
-
-IMAGE_EXTENSIONS = {
-    ".bmp",
-    ".gif",
-    ".jpeg",
-    ".jpg",
-    ".png",
-    ".tif",
-    ".tiff",
-    ".webp",
-}
-
-
 @dataclass(frozen=True)
 class MediaFile:
     path: Path
@@ -380,10 +356,6 @@ def classify_path(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix in VIDEO_EXTENSIONS:
         return "video"
-    if suffix in AUDIO_EXTENSIONS:
-        return "audio"
-    if suffix in IMAGE_EXTENSIONS:
-        return "image"
     return "unknown"
 
 
@@ -2605,21 +2577,6 @@ def estimate_aggressive_video_proxy(
     )
 
 
-def estimate_image_private_chunk(media: MediaFile) -> CarrierStrategy:
-    technical = clamp(media.size // 10, 1 * MIB, 32 * MIB)
-    recommended = clamp(media.size // 20, 1 * MIB, 8 * MIB)
-    return CarrierStrategy(
-        source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem} edited{media.path.suffix}"),
-        name="Small private image chunk",
-        carrier_type="image-private-chunk",
-        technical_bytes=technical,
-        recommended_bytes=min(recommended, technical),
-        tools=("exiftool",),
-        note="Supplemental capacity only; large image private chunks become obvious quickly.",
-    )
-
-
 def build_strategies(
     media_files: list[MediaFile],
     mode: str,
@@ -2629,10 +2586,7 @@ def build_strategies(
     strategies: list[CarrierStrategy] = []
 
     for media in media_files:
-        if media.kind == "audio":
-            continue
-
-        elif media.kind == "video":
+        if media.kind == "video":
             if mode == "aggressive":
                 strategies.append(
                     estimate_aggressive_video_proxy(
@@ -2641,9 +2595,6 @@ def build_strategies(
                 )
             else:
                 strategies.append(estimate_video_remux(media))
-
-        elif media.kind == "image":
-            strategies.append(estimate_image_private_chunk(media))
 
     used_generated_paths = {
         media.path.resolve() for media in media_files
@@ -2730,7 +2681,6 @@ def strategy_priority(strategy: CarrierStrategy) -> tuple[int, int, str]:
         "mkv-void": 0,
         "mkv-pcm-track": 0,
         "mp4-free": 1,
-        "image-private-chunk": 9,
     }.get(strategy.carrier_type, 8)
     is_existing = 1 if strategy.carrier_path.resolve() == strategy.source_path.resolve() else 0
     return (is_existing, type_priority, str(strategy.carrier_path).lower())
