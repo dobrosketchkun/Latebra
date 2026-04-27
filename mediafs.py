@@ -8,12 +8,14 @@ media preparation, span discovery, and capacity-estimation layers.
 from __future__ import annotations
 
 import argparse
+import bisect
 import getpass
 import hashlib
 import hmac
 import importlib
 import logging
 import json
+import mmap
 import os
 import secrets
 import subprocess
@@ -34,6 +36,7 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 FLAC_METADATA_HEADER_SIZE = 4
 FLAC_MAX_METADATA_BLOCK_SIZE = 0xFFFFFF
+FLAC_MEDIAFS_APPLICATION_ID = b"MFS1"
 WAV_HEADER_SIZE = 44
 WAV_MAX_RIFF_SIZE = 0xFFFFFFFF
 MP4_MAX_BOX_SIZE = 0xFFFFFFFF
@@ -41,6 +44,21 @@ MEDIAFS_MP4_UUID = bytes.fromhex("7f4f8d6f8f5b4f7aa6b04fd4a6d4d601")
 EBML_HEADER_ID = bytes.fromhex("1A45DFA3")
 MKV_SEGMENT_ID = bytes.fromhex("18538067")
 MKV_VOID_ID = bytes.fromhex("EC")
+MKV_TRACKS_ID = bytes.fromhex("1654AE6B")
+MKV_TRACK_ENTRY_ID = bytes.fromhex("AE")
+MKV_TRACK_NUMBER_ID = bytes.fromhex("D7")
+MKV_TRACK_TYPE_ID = bytes.fromhex("83")
+MKV_CODEC_ID_ID = bytes.fromhex("86")
+MKV_TRACK_NAME_ID = bytes.fromhex("536E")
+MKV_CLUSTER_ID = bytes.fromhex("1F43B675")
+MKV_SIMPLE_BLOCK_ID = bytes.fromhex("A3")
+MKV_BLOCK_GROUP_ID = bytes.fromhex("A0")
+MKV_BLOCK_ID = bytes.fromhex("A1")
+MKV_PCM_STORAGE_TRACK_NAMES = (
+    "translation pcm",
+    "commentary pcm",
+    "alternate pcm",
+)
 DEFAULT_BLOCK_SIZE = 4096
 COPY_BUFFER_SIZE = 1024 * 1024
 CRYPTO_MAGIC = b"MFSCRYPT"
@@ -173,17 +191,29 @@ class SpanStore:
 
         self.spans = tuple(span for span in spans if span.length > 0)
         self.block_size = block_size
-        self.total_size = sum(span.length for span in self.spans)
+        self._span_starts: list[int] = []
+        running = 0
+        for span in self.spans:
+            self._span_starts.append(running)
+            running += span.length
+        self.total_size = running
         self.usable_size = (self.total_size // block_size) * block_size
         self.block_count = self.usable_size // block_size
-        self.identities = tuple(capture_carrier_identity(span) for span in self.spans)
+        self.identity_spans: dict[tuple[Path, str], Span] = {}
+        self.identities: dict[tuple[Path, str], CarrierIdentity] = {}
+        for span in self.spans:
+            key = (span.file_path.resolve(), span.carrier_type)
+            if key not in self.identities:
+                self.identity_spans[key] = span
+                self.identities[key] = capture_carrier_identity(span)
         self._validated = False
         self._handles: dict[Path, object] = {}
 
     def validate(self) -> None:
         if self._validated:
             return
-        for identity, span in zip(self.identities, self.spans):
+        for key, identity in self.identities.items():
+            span = self.identity_spans[key]
             current = capture_carrier_identity(span)
             if current != identity:
                 raise ValueError(f"carrier changed since span store creation: {span.file_path}")
@@ -209,31 +239,28 @@ class SpanStore:
 
         locations: list[SpanLocation] = []
         remaining = length
-        logical_cursor = 0
+        idx = bisect.bisect_right(self._span_starts, offset) - 1
+        span_count = len(self.spans)
 
-        for span in self.spans:
-            span_start = logical_cursor
-            span_end = span_start + span.length
-            logical_cursor = span_end
-
-            if offset >= span_end:
-                continue
-            if offset + remaining <= span_start:
-                break
-
+        while remaining > 0 and 0 <= idx < span_count:
+            span = self.spans[idx]
+            span_start = self._span_starts[idx]
             span_offset = max(0, offset - span_start)
             available = span.length - span_offset
+            if available <= 0:
+                idx += 1
+                continue
             chunk_length = min(remaining, available)
             locations.append(
                 SpanLocation(span=span, span_offset=span_offset, length=chunk_length)
             )
             remaining -= chunk_length
             offset += chunk_length
+            idx += 1
 
-            if remaining == 0:
-                return tuple(locations)
-
-        raise ValueError("span store mapping failed before satisfying I/O")
+        if remaining > 0:
+            raise ValueError("span store mapping failed before satisfying I/O")
+        return tuple(locations)
 
     def read(self, offset: int, length: int) -> bytes:
         self.validate()
@@ -1248,6 +1275,7 @@ def create_media_file_system(
     include_mp4_free: bool = False,
     include_mp4_uuid: bool = False,
     include_mkv_void: bool = False,
+    include_mkv_pcm: bool = False,
     verbose: bool = True,
     debug: bool = False,
 ):
@@ -1285,6 +1313,7 @@ def create_media_file_system(
         include_mp4_free=include_mp4_free,
         include_mp4_uuid=include_mp4_uuid,
         include_mkv_void=include_mkv_void,
+        include_mkv_pcm=include_mkv_pcm,
     )
     volume = open_encrypted_volume(store, password)
 
@@ -1728,14 +1757,14 @@ def capture_carrier_identity(span: Span) -> CarrierIdentity:
         raise ValueError(f"span extends beyond carrier size: {span.carrier_id}")
 
     marker = "unknown"
-    if span.carrier_type == "flac-padding":
+    if span.carrier_type in {"flac-padding", "flac-application"}:
         try:
             with span.file_path.open("rb") as handle:
                 marker = handle.read(4).decode("ascii", errors="replace")
         except OSError as exc:
             raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
         if marker != "fLaC":
-            raise ValueError(f"FLAC padding span is not in a FLAC file: {span.file_path}")
+            raise ValueError(f"FLAC span is not in a FLAC file: {span.file_path}")
     elif span.carrier_type == "wav-pcm":
         try:
             with span.file_path.open("rb") as handle:
@@ -1767,14 +1796,14 @@ def capture_carrier_identity(span: Span) -> CarrierIdentity:
         marker = box_type.decode("ascii", errors="replace")
         if box_size < 24 or marker not in {"ftyp", "uuid"}:
             raise ValueError(f"MP4 uuid span is not in an MP4-like file: {span.file_path}")
-    elif span.carrier_type == "mkv-void":
+    elif span.carrier_type in {"mkv-void", "mkv-pcm-track"}:
         try:
             with span.file_path.open("rb") as handle:
                 marker = handle.read(4).hex()
         except OSError as exc:
             raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
         if marker.lower() != EBML_HEADER_ID.hex().lower():
-            raise ValueError(f"MKV Void span is not in an EBML file: {span.file_path}")
+            raise ValueError(f"MKV span is not in an EBML file: {span.file_path}")
 
     return CarrierIdentity(path=span.file_path.resolve(), size=size, marker=marker)
 
@@ -1797,6 +1826,30 @@ def iter_padding_block_lengths(
         padding_block_size = min(remaining, max_aligned_block_size)
         yield padding_block_size
         remaining -= padding_block_size
+
+
+def iter_flac_application_writable_lengths(
+    total_size: int,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+) -> Iterable[int]:
+    if block_size <= 0:
+        raise ValueError("block size must be greater than zero")
+    if total_size <= 0:
+        raise ValueError("application payload size must be greater than zero")
+    if total_size % block_size != 0:
+        raise ValueError("application payload size must be a multiple of the logical block size")
+
+    max_writable_block_size = (
+        (FLAC_MAX_METADATA_BLOCK_SIZE - len(FLAC_MEDIAFS_APPLICATION_ID)) // block_size
+    ) * block_size
+    if max_writable_block_size <= 0:
+        raise ValueError("logical block size is too large for FLAC application blocks")
+
+    remaining = total_size
+    while remaining:
+        writable_size = min(remaining, max_writable_block_size)
+        yield writable_size
+        remaining -= writable_size
 
 
 def write_flac_metadata_block(
@@ -1836,7 +1889,7 @@ def copy_stream_range(source, target, start_offset: int) -> None:
 
 
 def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: int) -> tuple[Span, ...]:
-    """Copy a FLAC and append new legal PADDING blocks before audio frames."""
+    """Copy a FLAC and append legal APPLICATION metadata blocks before audio frames."""
     if input_path.resolve() == output_path.resolve():
         raise ValueError("input and output must be different paths")
     if output_path.exists():
@@ -1848,7 +1901,7 @@ def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: 
     if blocks[0].block_type != 0:
         raise ValueError(f"first FLAC metadata block is not STREAMINFO: {input_path}")
 
-    padding_lengths = tuple(iter_padding_block_lengths(padding_size))
+    application_lengths = tuple(iter_flac_application_writable_lengths(padding_size))
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with input_path.open("rb") as source, output_path.open("wb") as target:
@@ -1856,6 +1909,11 @@ def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: 
 
         for block in blocks:
             if block.block_type == 1:
+                continue
+            if (
+                block.block_type == 2
+                and block.payload.startswith(FLAC_MEDIAFS_APPLICATION_ID)
+            ):
                 continue
             write_flac_metadata_block(
                 target,
@@ -1865,22 +1923,23 @@ def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: 
                 payload=block.payload,
             )
 
-        for index, block_length in enumerate(padding_lengths):
+        for index, writable_length in enumerate(application_lengths):
             write_flac_metadata_block(
                 target,
-                1,
-                block_length,
-                is_last=index == len(padding_lengths) - 1,
+                2,
+                len(FLAC_MEDIAFS_APPLICATION_ID) + writable_length,
+                is_last=index == len(application_lengths) - 1,
+                payload=FLAC_MEDIAFS_APPLICATION_ID + (b"\0" * writable_length),
             )
 
         copy_stream_range(source, target, audio_start)
 
-    all_spans = parse_flac_padding_spans(output_path)
-    created_spans = all_spans[-len(padding_lengths) :]
+    all_spans = parse_flac_application_spans(output_path)
+    created_spans = all_spans[-len(application_lengths) :]
     created_span_bytes = sum(span.length for span in created_spans)
     if created_span_bytes != padding_size:
         raise ValueError(
-            "created FLAC padding does not match requested size: "
+            "created FLAC application payload does not match requested size: "
             f"{created_span_bytes} != {padding_size}"
         )
     return created_spans
@@ -2105,6 +2164,30 @@ def read_ebml_id(handle) -> tuple[bytes, int] | None:
     return first + remaining, width
 
 
+def read_ebml_vint_from_bytes(data: bytes, offset: int = 0) -> tuple[int, int] | None:
+    if offset >= len(data):
+        return None
+    first_byte = data[offset]
+    mask = 0x80
+    width = 1
+    while width <= 8 and not (first_byte & mask):
+        mask >>= 1
+        width += 1
+    if width > 8 or offset + width > len(data):
+        return None
+    raw = data[offset : offset + width]
+    value = int.from_bytes(raw, "big") & ((1 << (7 * width)) - 1)
+    return value, width
+
+
+def parse_ebml_uint(payload: bytes) -> int:
+    return int.from_bytes(payload, "big") if payload else 0
+
+
+def parse_ebml_text(payload: bytes) -> str:
+    return payload.decode("utf-8", errors="replace")
+
+
 def write_ebml_element(handle, element_id: bytes, payload: bytes) -> None:
     handle.write(element_id)
     handle.write(encode_ebml_size(len(payload)))
@@ -2250,6 +2333,7 @@ def encode_480p_proxy_mkv(
     if output_path.exists():
         raise FileExistsError(f"output already exists: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
     command = [
         ffmpeg_command,
         "-hide_banner",
@@ -2258,7 +2342,18 @@ def encode_480p_proxy_mkv(
         "-i",
         str(input_path),
         "-map",
-        "0",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+    ]
+    command.extend(
+        [
+            "-map",
+            "0:s?",
+        ]
+    )
+    command.extend(
+        [
         "-vf",
         "scale=-2:480",
         "-c:v",
@@ -2268,9 +2363,107 @@ def encode_480p_proxy_mkv(
         "-crf",
         "30",
         "-c:a",
-        "copy",
+        "aac",
+        "-b:a",
+        "96k",
+        "-ac:a",
+        "2",
         "-c:s",
         "copy",
+        "-metadata:s:a:0",
+        "title=Original audio",
+        "-metadata:s:a:0",
+        "language=und",
+        ]
+    )
+    command.extend(
+        [
+        "-disposition:a:0",
+        "default",
+        "-f",
+        "matroska",
+        "-n",
+        str(output_path),
+        ]
+    )
+    try:
+        subprocess.run(command, check=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f"ffmpeg executable not found: {ffmpeg_command}") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"ffmpeg failed to encode 480p proxy MKV: {input_path}") from exc
+
+
+def encode_480p_proxy_pcm_storage_mkv(
+    input_path: Path,
+    output_path: Path,
+    pcm_payload_size: int,
+    ffmpeg_command: str = "ffmpeg",
+) -> None:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    if pcm_payload_size <= 0:
+        raise ValueError("PCM storage payload size must be greater than zero")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    sample_rate = 48000
+    channels = 2
+    bytes_per_sample = 2
+    bytes_per_frame = channels * bytes_per_sample
+    byte_rate = sample_rate * bytes_per_frame
+    samples_per_block = DEFAULT_BLOCK_SIZE // bytes_per_frame
+    blocks_per_packet = max(1, (sample_rate + samples_per_block - 1) // samples_per_block)
+    nb_samples = samples_per_block * blocks_per_packet
+    duration = max(1, (pcm_payload_size + byte_rate - 1) // byte_rate + 1)
+    command = [
+        ffmpeg_command,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-f",
+        "lavfi",
+        "-t",
+        str(duration),
+        "-i",
+        f"anullsrc=channel_layout=stereo:sample_rate={sample_rate}:nb_samples={nb_samples}",
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-map",
+        "1:a:0",
+        "-map",
+        "0:s?",
+        "-vf",
+        "scale=-2:480",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "30",
+        "-c:a:0",
+        "aac",
+        "-b:a:0",
+        "96k",
+        "-ac:a:0",
+        "2",
+        "-c:a:1",
+        "pcm_s16le",
+        "-c:s",
+        "copy",
+        "-metadata:s:a:0",
+        "title=Original audio",
+        "-metadata:s:a:1",
+        "title=Translation PCM",
+        "-metadata:s:a:1",
+        "language=eng",
+        "-disposition:a:0",
+        "default",
+        "-disposition:a:1",
+        "0",
         "-f",
         "matroska",
         "-n",
@@ -2281,7 +2474,7 @@ def encode_480p_proxy_mkv(
     except FileNotFoundError as exc:
         raise ValueError(f"ffmpeg executable not found: {ffmpeg_command}") from exc
     except subprocess.CalledProcessError as exc:
-        raise ValueError(f"ffmpeg failed to encode 480p proxy MKV: {input_path}") from exc
+        raise ValueError(f"ffmpeg failed to encode MKV with PCM storage track: {input_path}") from exc
 
 
 def create_mkv_void_carrier_from_source(
@@ -2323,8 +2516,46 @@ def create_aggressive_mkv_proxy_void_carrier_from_source(
     if temp_path.exists():
         raise FileExistsError(f"temporary proxy file already exists: {temp_path}")
     try:
-        encode_480p_proxy_mkv(input_path, temp_path, ffmpeg_command=ffmpeg_command)
+        encode_480p_proxy_mkv(
+            input_path,
+            temp_path,
+            ffmpeg_command=ffmpeg_command,
+        )
         return insert_mkv_void_after_header(temp_path, output_path, void_size)
+    except Exception:
+        if output_path.exists():
+            output_path.unlink()
+        raise
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def create_aggressive_mkv_pcm_storage_carrier_from_source(
+    input_path: Path,
+    output_path: Path,
+    payload_size: int,
+    ffmpeg_command: str = "ffmpeg",
+) -> tuple[Span, ...]:
+    if input_path.resolve() == output_path.resolve():
+        raise ValueError("input and output must be different paths")
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    temp_path = output_path.with_name(f"{output_path.stem}.pcm-storage.tmp.mkv")
+    if temp_path.exists():
+        raise FileExistsError(f"temporary PCM storage file already exists: {temp_path}")
+    try:
+        encode_480p_proxy_pcm_storage_mkv(
+            input_path,
+            temp_path,
+            payload_size,
+            ffmpeg_command=ffmpeg_command,
+        )
+        temp_path.replace(output_path)
+        spans = parse_mkv_pcm_storage_spans(output_path)
+        if sum(span.length for span in spans) < payload_size:
+            raise ValueError("created MKV PCM storage spans are smaller than requested payload")
+        return spans
     except Exception:
         if output_path.exists():
             output_path.unlink()
@@ -2376,11 +2607,179 @@ def parse_mkv_void_spans(path: Path) -> tuple[Span, ...]:
                     )
                     void_index += 1
                 elif element_id == MKV_SEGMENT_ID:
-                    ranges_to_scan.append((next_offset, end_offset))
                     ranges_to_scan.append((payload_offset, next_offset))
 
                 ranges_to_scan.append((next_offset, end_offset))
     except OSError:
+        return ()
+    return tuple(spans)
+
+
+def parse_mkv_track_entry(payload: bytes) -> tuple[int | None, str, str]:
+    offset = 0
+    track_number: int | None = None
+    codec_id = ""
+    track_name = ""
+    while offset < len(payload):
+        id_result = read_ebml_id_from_bytes(payload, offset)
+        if id_result is None:
+            break
+        element_id, id_width = id_result
+        size_result = read_ebml_size_from_bytes(payload, offset + id_width)
+        if size_result is None:
+            break
+        element_size, size_width = size_result
+        element_payload_offset = offset + id_width + size_width
+        next_offset = element_payload_offset + element_size
+        if next_offset > len(payload):
+            break
+        element_payload = payload[element_payload_offset:next_offset]
+        if element_id == MKV_TRACK_NUMBER_ID:
+            track_number = parse_ebml_uint(element_payload)
+        elif element_id == MKV_CODEC_ID_ID:
+            codec_id = parse_ebml_text(element_payload)
+        elif element_id == MKV_TRACK_NAME_ID:
+            track_name = parse_ebml_text(element_payload)
+        offset = next_offset
+    return track_number, codec_id, track_name
+
+
+def read_ebml_id_from_bytes(data: bytes, offset: int = 0) -> tuple[bytes, int] | None:
+    if offset >= len(data):
+        return None
+    first_byte = data[offset]
+    mask = 0x80
+    width = 1
+    while width <= 4 and not (first_byte & mask):
+        mask >>= 1
+        width += 1
+    if width > 4 or offset + width > len(data):
+        return None
+    return data[offset : offset + width], width
+
+
+def read_ebml_size_from_bytes(data: bytes, offset: int = 0) -> tuple[int, int] | None:
+    return read_ebml_vint_from_bytes(data, offset)
+
+
+def parse_mkv_tracks_payload(payload: bytes) -> set[int]:
+    offset = 0
+    pcm_tracks: set[int] = set()
+    while offset < len(payload):
+        id_result = read_ebml_id_from_bytes(payload, offset)
+        if id_result is None:
+            break
+        element_id, id_width = id_result
+        size_result = read_ebml_size_from_bytes(payload, offset + id_width)
+        if size_result is None:
+            break
+        element_size, size_width = size_result
+        element_payload_offset = offset + id_width + size_width
+        next_offset = element_payload_offset + element_size
+        if next_offset > len(payload):
+            break
+        if element_id == MKV_TRACK_ENTRY_ID:
+            track_number, codec_id, track_name = parse_mkv_track_entry(
+                payload[element_payload_offset:next_offset]
+            )
+            normalized_name = track_name.casefold()
+            if (
+                track_number is not None
+                and codec_id == "A_PCM/INT/LIT"
+                and any(marker in normalized_name for marker in MKV_PCM_STORAGE_TRACK_NAMES)
+            ):
+                pcm_tracks.add(track_number)
+        offset = next_offset
+    return pcm_tracks
+
+
+def parse_mkv_block_payload_span(
+    data,
+    path: Path,
+    payload_offset: int,
+    element_size: int,
+    pcm_track_numbers: set[int],
+    span_index: int,
+) -> Span | None:
+    if element_size <= 4:
+        return None
+    head = bytes(data[payload_offset : payload_offset + min(16, element_size)])
+    track_result = read_ebml_vint_from_bytes(head)
+    if track_result is None:
+        return None
+    track_number, track_width = track_result
+    if track_number not in pcm_track_numbers:
+        return None
+    header_length = track_width + 3
+    if element_size <= header_length:
+        return None
+    flags = head[track_width + 2]
+    lacing = flags & 0x06
+    if lacing:
+        return None
+    frame_offset = payload_offset + header_length
+    frame_size = element_size - header_length
+    usable_size = (frame_size // DEFAULT_BLOCK_SIZE) * DEFAULT_BLOCK_SIZE
+    if usable_size <= 0:
+        return None
+    return Span(
+        file_path=path,
+        offset=frame_offset,
+        length=usable_size,
+        carrier_type="mkv-pcm-track",
+        carrier_id=f"{path.name}:pcm-track:{span_index}",
+    )
+
+
+def parse_mkv_pcm_storage_spans(path: Path) -> tuple[Span, ...]:
+    spans: list[Span] = []
+    pcm_track_numbers: set[int] = set()
+    try:
+        with path.open("rb") as handle:
+            file_size = path.stat().st_size
+            if file_size == 0:
+                return ()
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                span_index = 0
+                ranges_to_scan = [(0, file_size)]
+                while ranges_to_scan:
+                    offset, end_offset = ranges_to_scan.pop()
+                    if offset >= end_offset:
+                        continue
+                    id_result = read_ebml_id_from_bytes(data, offset)
+                    if id_result is None:
+                        continue
+                    element_id, id_width = id_result
+                    size_result = read_ebml_size_from_bytes(data, offset + id_width)
+                    if size_result is None:
+                        continue
+                    element_size, size_width = size_result
+                    payload_offset = offset + id_width + size_width
+                    next_offset = payload_offset + element_size
+                    if next_offset > end_offset or next_offset <= offset:
+                        continue
+
+                    if element_id == MKV_TRACKS_ID:
+                        pcm_track_numbers.update(
+                            parse_mkv_tracks_payload(bytes(data[payload_offset:next_offset]))
+                        )
+                    elif element_id in {MKV_SIMPLE_BLOCK_ID, MKV_BLOCK_ID} and pcm_track_numbers:
+                        span = parse_mkv_block_payload_span(
+                            data,
+                            path,
+                            payload_offset,
+                            element_size,
+                            pcm_track_numbers,
+                            span_index,
+                        )
+                        if span is not None:
+                            spans.append(span)
+                            span_index += 1
+                    elif element_id in {MKV_SEGMENT_ID, MKV_CLUSTER_ID, MKV_BLOCK_GROUP_ID}:
+                        ranges_to_scan.append((payload_offset, next_offset))
+
+                    ranges_to_scan.append((next_offset, end_offset))
+    except (OSError, ValueError):
         return ()
     return tuple(spans)
 
@@ -2544,7 +2943,7 @@ def parse_mp4_uuid_spans(path: Path) -> tuple[Span, ...]:
 
 
 def parse_flac_padding_spans(path: Path) -> tuple[Span, ...]:
-    """Return existing FLAC PADDING metadata blocks as fixed writable spans."""
+    """Return legacy FLAC PADDING spans; do not use for new writable carriers."""
     spans: list[Span] = []
 
     try:
@@ -2585,6 +2984,57 @@ def parse_flac_padding_spans(path: Path) -> tuple[Span, ...]:
         return ()
 
 
+def parse_flac_application_spans(path: Path) -> tuple[Span, ...]:
+    """Return MediaFS FLAC APPLICATION metadata blocks as fixed writable spans."""
+    spans: list[Span] = []
+
+    try:
+        with path.open("rb") as handle:
+            if handle.read(4) != b"fLaC":
+                return ()
+
+            offset = 4
+            block_index = 0
+            while True:
+                header = handle.read(4)
+                if len(header) != 4:
+                    return tuple(spans)
+
+                is_last = bool(header[0] & 0x80)
+                block_type = header[0] & 0x7F
+                block_length = int.from_bytes(header[1:4], "big")
+                payload_offset = offset + 4
+
+                if block_type == 2 and block_length > len(FLAC_MEDIAFS_APPLICATION_ID):
+                    app_id = handle.read(len(FLAC_MEDIAFS_APPLICATION_ID))
+                    if app_id == FLAC_MEDIAFS_APPLICATION_ID:
+                        writable_length = block_length - len(FLAC_MEDIAFS_APPLICATION_ID)
+                        aligned_length = (writable_length // DEFAULT_BLOCK_SIZE) * DEFAULT_BLOCK_SIZE
+                        if aligned_length > 0:
+                            spans.append(
+                                Span(
+                                    file_path=path,
+                                    offset=payload_offset + len(FLAC_MEDIAFS_APPLICATION_ID),
+                                    length=aligned_length,
+                                    carrier_type="flac-application",
+                                    carrier_id=f"{path.name}:application:{block_index}",
+                                )
+                            )
+                        handle.seek(payload_offset + block_length)
+                    else:
+                        handle.seek(payload_offset + block_length)
+                else:
+                    handle.seek(block_length, 1)
+
+                offset = payload_offset + block_length
+                block_index += 1
+
+                if is_last:
+                    return tuple(spans)
+    except OSError:
+        return ()
+
+
 def clamp(value: int, lower: int, upper: int) -> int:
     return max(lower, min(value, upper))
 
@@ -2609,21 +3059,6 @@ def is_likely_generated_source(path: Path) -> bool:
     return any(stem.endswith(suffix) for suffix in GENERATED_SOURCE_SUFFIXES)
 
 
-def estimate_flac_padding_copy(media: MediaFile) -> CarrierStrategy:
-    technical = clamp(media.size // 2, 64 * MIB, 2 * GIB)
-    recommended = clamp(media.size // 4, 32 * MIB, 512 * MIB)
-    return CarrierStrategy(
-        source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem} audio master.flac"),
-        name="Prepared FLAC padding copy",
-        carrier_type="flac-padding",
-        technical_bytes=technical,
-        recommended_bytes=min(recommended, technical),
-        tools=("ffmpeg", "metaflac"),
-        note="Preparation would create/copy a FLAC and add a legal PADDING block.",
-    )
-
-
 def estimate_video_remux(media: MediaFile) -> CarrierStrategy:
     technical = clamp(media.size // 4, 128 * MIB, 2 * GIB)
     recommended = clamp(media.size // 10, 64 * MIB, 768 * MIB)
@@ -2639,36 +3074,22 @@ def estimate_video_remux(media: MediaFile) -> CarrierStrategy:
     )
 
 
-def estimate_video_audio_extract(media: MediaFile) -> CarrierStrategy:
-    technical = clamp(media.size // 8, 64 * MIB, 1 * GIB)
-    recommended = clamp(media.size // 12, 32 * MIB, 512 * MIB)
-    return CarrierStrategy(
-        source_path=media.path,
-        carrier_path=media.path.with_name(f"{media.path.stem} soundtrack.flac"),
-        name="Extracted audio FLAC padding carrier",
-        carrier_type="flac-padding",
-        technical_bytes=technical,
-        recommended_bytes=min(recommended, technical),
-        tools=("ffmpeg", "metaflac"),
-        note="Audio would be extracted before mount time, then wrapped as a FLAC carrier.",
-    )
-
-
 def estimate_aggressive_video_proxy(media: MediaFile) -> CarrierStrategy:
     technical = max(0, int(media.size * 0.70))
     recommended = max(0, int(media.size * 0.50))
     return CarrierStrategy(
         source_path=media.path,
         carrier_path=media.path.with_name(f"{media.path.stem} 480p.mkv"),
-        name="Aggressive low-bitrate 480p/460p proxy carrier",
-        carrier_type="mkv-void",
+        name="Aggressive 480p proxy with fake PCM translation storage track",
+        carrier_type="mkv-pcm-track",
         technical_bytes=technical,
         recommended_bytes=min(recommended, technical),
         tools=("ffmpeg", "mkvmerge"),
         note=(
-            "Opt-in quality-loss mode: re-encode a smaller proxy copy and use the "
-            "saved byte budget for legal carrier regions. Originals stay untouched "
-            "unless replace-originals output policy is explicitly selected."
+            "Opt-in quality-loss mode: re-encode a smaller proxy MKV, transcode "
+            "original audio to lower bitrate AAC, then add a fake PCM translation/commentary "
+            "track whose sample payload provides writable storage spans. "
+            "Originals stay untouched unless replace-originals output policy is explicitly selected."
         ),
     )
 
@@ -2688,37 +3109,21 @@ def estimate_image_private_chunk(media: MediaFile) -> CarrierStrategy:
     )
 
 
-def build_strategies(media_files: list[MediaFile], mode: str) -> list[CarrierStrategy]:
+def build_strategies(
+    media_files: list[MediaFile],
+    mode: str,
+) -> list[CarrierStrategy]:
     strategies: list[CarrierStrategy] = []
 
     for media in media_files:
         if media.kind == "audio":
-            if media.path.suffix.lower() == ".flac":
-                spans = parse_flac_padding_spans(media.path)
-                if spans:
-                    span_bytes = sum(span.length for span in spans)
-                    strategies.append(
-                        CarrierStrategy(
-                            source_path=media.path,
-                            carrier_path=media.path,
-                            name="Existing FLAC padding spans",
-                            carrier_type="flac-padding",
-                            technical_bytes=span_bytes,
-                            recommended_bytes=span_bytes,
-                            note="Read-only discovery of PADDING blocks already present.",
-                            spans=spans,
-                        )
-                    )
-                strategies.append(estimate_flac_padding_copy(media))
-            else:
-                strategies.append(estimate_flac_padding_copy(media))
+            continue
 
         elif media.kind == "video":
             if mode == "aggressive":
                 strategies.append(estimate_aggressive_video_proxy(media))
             else:
                 strategies.append(estimate_video_remux(media))
-            strategies.append(estimate_video_audio_extract(media))
 
         elif media.kind == "image":
             strategies.append(estimate_image_private_chunk(media))
@@ -2748,7 +3153,11 @@ def build_strategies(media_files: list[MediaFile], mode: str) -> list[CarrierStr
     return unique_strategies
 
 
-def build_prepare_report(folder: Path, mode: str, recursive: bool) -> PrepareReport:
+def build_prepare_report(
+    folder: Path,
+    mode: str,
+    recursive: bool,
+) -> PrepareReport:
     media_files, unknown_files = discover_media(folder, recursive)
     report = PrepareReport(
         folder=folder,
@@ -2763,6 +3172,14 @@ def build_prepare_report(folder: Path, mode: str, recursive: bool) -> PrepareRep
         report.warnings.append(
             "Aggressive mode is a dry-run estimate for quality-loss proxy copies; "
             "no files are changed by prepare."
+        )
+    report.warnings.append(
+        "Standalone FLAC/extracted-audio carriers are disabled; audio-derived output stays inside MKV only."
+    )
+    if mode == "aggressive":
+        report.warnings.append(
+            "Aggressive MKV output adds a fake PCM translation/commentary track; "
+            "the PCM sample payload is used as writable storage."
         )
     if unknown_files:
         report.warnings.append(
@@ -2785,10 +3202,12 @@ def strategy_capacity(strategy: CarrierStrategy, capacity_basis: str) -> int:
 def strategy_priority(strategy: CarrierStrategy) -> tuple[int, int, str]:
     type_priority = {
         "mkv-void": 0,
+        "mkv-pcm-track": 0,
         "mp4-free": 1,
         "mp4-uuid": 2,
-        "flac-padding": 3,
-        "wav-pcm": 4,
+        "flac-application": 3,
+        "flac-padding": 4,
+        "wav-pcm": 5,
         "image-private-chunk": 9,
     }.get(strategy.carrier_type, 8)
     is_existing = 1 if strategy.carrier_path.resolve() == strategy.source_path.resolve() else 0
@@ -2832,6 +3251,7 @@ def build_preparation_plan(
                 include_mp4_free=True,
                 include_mp4_uuid=True,
                 include_mkv_void=True,
+                include_mkv_pcm=True,
             )
         }
         before_count = len(candidate_strategies)
@@ -2890,6 +3310,16 @@ def build_preparation_plan(
             "prepare-carriers --yes; originals stay untouched unless --output-policy "
             "replace-originals is explicitly selected."
         )
+    if any(carrier.strategy.carrier_type == "flac-application" for carrier in plan.selected):
+        plan.warnings.append(
+            "FLAC APPLICATION blocks are format-legal but should stay supplemental; "
+            "very large FLAC metadata regions are easy to notice with inspection tools."
+        )
+    if mode == "aggressive":
+        plan.warnings.append(
+            "Aggressive MKV creation transcodes original audio to AAC 96k and adds "
+            "a fake PCM translation/commentary storage track."
+        )
     return plan
 
 
@@ -2897,11 +3327,21 @@ def is_directly_buildable_planned_carrier(carrier: PlannedCarrier) -> bool:
     strategy = carrier.strategy
     if strategy.carrier_path.resolve() == strategy.source_path.resolve():
         return False
-    return strategy.carrier_type in {"mkv-void", "flac-padding"}
+    return strategy.carrier_type in {"mkv-void", "mkv-pcm-track"}
 
 
-def create_direct_planned_carrier(carrier: PlannedCarrier, ffmpeg_command: str = "ffmpeg") -> tuple[Span, ...]:
+def create_direct_planned_carrier(
+    carrier: PlannedCarrier,
+    ffmpeg_command: str = "ffmpeg",
+) -> tuple[Span, ...]:
     strategy = carrier.strategy
+    if strategy.carrier_type == "mkv-pcm-track":
+        return create_aggressive_mkv_pcm_storage_carrier_from_source(
+            strategy.source_path,
+            strategy.carrier_path,
+            carrier.planned_bytes,
+            ffmpeg_command=ffmpeg_command,
+        )
     if strategy.carrier_type == "mkv-void":
         if strategy.name.startswith("Aggressive "):
             return (
@@ -2919,13 +3359,6 @@ def create_direct_planned_carrier(carrier: PlannedCarrier, ffmpeg_command: str =
                 carrier.planned_bytes,
                 ffmpeg_command=ffmpeg_command,
             ),
-        )
-    if strategy.carrier_type == "flac-padding":
-        return create_flac_padding_carrier_from_source(
-            strategy.source_path,
-            strategy.carrier_path,
-            carrier.planned_bytes,
-            ffmpeg_command=ffmpeg_command,
         )
     raise ValueError(f"planned carrier type is not directly buildable: {strategy.carrier_type}")
 
@@ -2992,6 +3425,21 @@ def replace_original_sources_after_creation(plan: PreparationPlan) -> list[tuple
     return replaced
 
 
+def summarize_spans(spans: list[Span] | tuple[Span, ...]) -> list[tuple[Path, str, int, int]]:
+    summary: dict[tuple[Path, str], tuple[int, int]] = {}
+    for span in spans:
+        key = (span.file_path, span.carrier_type)
+        count, total = summary.get(key, (0, 0))
+        summary[key] = (count + 1, total + span.length)
+    return [
+        (path, carrier_type, count, total)
+        for (path, carrier_type), (count, total) in sorted(
+            summary.items(),
+            key=lambda item: (str(item[0][0]).lower(), item[0][1]),
+        )
+    ]
+
+
 def discover_existing_spans(
     folder: Path,
     recursive: bool,
@@ -2999,12 +3447,11 @@ def discover_existing_spans(
     include_mp4_free: bool = False,
     include_mp4_uuid: bool = False,
     include_mkv_void: bool = False,
+    include_mkv_pcm: bool = False,
 ) -> tuple[Span, ...]:
     media_files, _unknown_files = discover_media(folder, recursive)
     spans: list[Span] = []
     for media in media_files:
-        if media.path.suffix.lower() == ".flac":
-            spans.extend(parse_flac_padding_spans(media.path))
         if include_pcm and media.path.suffix.lower() in {".wav", ".wave"}:
             spans.extend(parse_wav_pcm_spans(media.path))
         if media.path.suffix.lower() in {".mp4", ".m4v"}:
@@ -3014,6 +3461,8 @@ def discover_existing_spans(
                 spans.extend(parse_mp4_uuid_spans(media.path))
         if include_mkv_void and media.path.suffix.lower() in {".mkv", ".webm"}:
             spans.extend(parse_mkv_void_spans(media.path))
+        if include_mkv_pcm and media.path.suffix.lower() in {".mkv", ".webm"}:
+            spans.extend(parse_mkv_pcm_storage_spans(media.path))
     return tuple(sorted(spans, key=lambda span: (str(span.file_path).lower(), span.offset)))
 
 
@@ -3025,6 +3474,7 @@ def open_span_store(
     include_mp4_free: bool = False,
     include_mp4_uuid: bool = False,
     include_mkv_void: bool = False,
+    include_mkv_pcm: bool = False,
 ) -> SpanStore:
     return SpanStore(
         discover_existing_spans(
@@ -3034,6 +3484,7 @@ def open_span_store(
             include_mp4_free=include_mp4_free,
             include_mp4_uuid=include_mp4_uuid,
             include_mkv_void=include_mkv_void,
+            include_mkv_pcm=include_mkv_pcm,
         ),
         block_size=block_size,
     )
@@ -3050,6 +3501,7 @@ def format_encrypted_mediafs(
     include_mp4_free: bool = True,
     include_mp4_uuid: bool = True,
     include_mkv_void: bool = True,
+    include_mkv_pcm: bool = True,
 ) -> EncryptedVolume:
     store = open_span_store(
         folder,
@@ -3059,6 +3511,7 @@ def format_encrypted_mediafs(
         include_mp4_free=include_mp4_free,
         include_mp4_uuid=include_mp4_uuid,
         include_mkv_void=include_mkv_void,
+        include_mkv_pcm=include_mkv_pcm,
     )
     encrypted_superblock = create_encrypted_superblock(store, label, password)
     store.write_block(SUPERBLOCK_BLOCK_INDEX, encrypted_superblock)
@@ -3197,7 +3650,11 @@ def prepare_command(args: argparse.Namespace) -> int:
     if not folder.is_dir():
         raise SystemExit(f"Path is not a folder: {folder}")
 
-    report = build_prepare_report(folder, args.mode, args.recursive)
+    report = build_prepare_report(
+        folder,
+        args.mode,
+        args.recursive,
+    )
     print_report(report)
     return 0
 
@@ -3308,11 +3765,11 @@ def prepare_carriers_command(args: argparse.Namespace) -> int:
     print("Created carriers:")
     if not created_spans:
         print("  (none)")
-    for span in created_spans:
+    for path, carrier_type, count, total in summarize_spans(created_spans):
         print(
             "  - "
-            f"{format_path(span.file_path)}: offset={span.offset}, "
-            f"length={format_bytes(span.length)}, type={span.carrier_type}"
+            f"{format_path(path)}: {format_bytes(total)} across {count} span(s), "
+            f"type={carrier_type}"
         )
     if replaced_sources:
         print()
@@ -3336,12 +3793,12 @@ def flac_add_padding_command(args: argparse.Namespace) -> int:
     except (OSError, ValueError, FileExistsError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Created FLAC padding carrier")
+    print("Created FLAC application-block carrier")
     print(f"Input: {format_path(input_path)}")
     print(f"Output: {format_path(output_path)}")
-    print(f"Requested padding: {format_bytes(args.padding_size)}")
-    print(f"Created padding spans: {len(spans)}")
-    print(f"Created padding total: {format_bytes(sum(span.length for span in spans))}")
+    print(f"Requested writable payload: {format_bytes(args.padding_size)}")
+    print(f"Created application spans: {len(spans)}")
+    print(f"Created writable total: {format_bytes(sum(span.length for span in spans))}")
     for span in spans:
         print(
             "  - "
@@ -3422,6 +3879,7 @@ def span_info_command(args: argparse.Namespace) -> int:
                 include_mp4_free=args.include_mp4_free,
                 include_mp4_uuid=args.include_mp4_uuid,
                 include_mkv_void=args.include_mkv_void,
+                include_mkv_pcm=args.include_mkv_pcm,
             ),
             block_size=args.block_size,
         )
@@ -3480,6 +3938,7 @@ def crypto_format_command(args: argparse.Namespace) -> int:
             include_mp4_free=args.include_mp4_free,
             include_mp4_uuid=args.include_mp4_uuid,
             include_mkv_void=args.include_mkv_void,
+            include_mkv_pcm=args.include_mkv_pcm,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -3512,6 +3971,7 @@ def crypto_open_command(args: argparse.Namespace) -> int:
             include_mp4_free=args.include_mp4_free,
             include_mp4_uuid=args.include_mp4_uuid,
             include_mkv_void=args.include_mkv_void,
+            include_mkv_pcm=args.include_mkv_pcm,
         )
         password = prompt_password(confirm=False)
         public_header, superblock = decrypt_superblock(store, password)
@@ -3547,6 +4007,7 @@ def open_volume_from_args(args: argparse.Namespace) -> EncryptedVolume:
         include_mp4_free=args.include_mp4_free,
         include_mp4_uuid=args.include_mp4_uuid,
         include_mkv_void=args.include_mkv_void,
+        include_mkv_pcm=args.include_mkv_pcm,
     )
     password = prompt_password(confirm=False)
     return open_encrypted_volume(store, password)
@@ -3587,7 +4048,7 @@ def fs_put_command(args: argparse.Namespace) -> int:
     print("Stored file in MediaFS")
     print(f"Name: {validate_mediafs_name(name)}")
     print(f"Size: {format_bytes(entry['size'])}")
-    print(f"Blocks: {len(entry['blocks'])}")
+    print(f"Blocks: {entry_block_count(entry)}")
     return 0
 
 
@@ -3615,7 +4076,7 @@ def fs_rm_command(args: argparse.Namespace) -> int:
 
     print("Removed file from MediaFS")
     print(f"Name: {validate_mediafs_name(args.name)}")
-    print(f"Freed blocks: {len(entry['blocks'])}")
+    print(f"Freed blocks: {entry_block_count(entry)}")
     return 0
 
 
@@ -3640,6 +4101,7 @@ def mount_command(args: argparse.Namespace) -> int:
             include_mp4_free=args.include_mp4_free,
             include_mp4_uuid=args.include_mp4_uuid,
             include_mkv_void=args.include_mkv_void,
+            include_mkv_pcm=args.include_mkv_pcm,
             verbose=args.verbose,
             debug=args.debug,
         )
@@ -3706,7 +4168,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         print_command(
             f"python .\\mediafs.py mount {command_path(folder)} {mountpoint}"
             f"{' --recursive' if recursive else ''} "
-            "--include-mkv-void --include-pcm --include-mp4-free --include-mp4-uuid"
+            "--include-mkv-void --include-mkv-pcm --include-pcm --include-mp4-free --include-mp4-uuid"
         )
         with console.status("Mounting through WinFsp..."):
             fs = create_media_file_system(
@@ -3719,6 +4181,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
                 include_mp4_free=True,
                 include_mp4_uuid=True,
                 include_mkv_void=True,
+                include_mkv_pcm=True,
                 verbose=False,
             )
             fs.start()
@@ -3800,19 +4263,6 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         mount_volume_interactively(folder, recursive)
         return 0
 
-    print_command(
-        f"python .\\mediafs.py prepare {command_path(folder)}"
-        + (" --recursive" if recursive else "")
-    )
-
-    with console.status("Scanning folder and calculating maximum sizes..."):
-        conservative_report = build_prepare_report(folder, "conservative", recursive)
-        aggressive_report = build_prepare_report(folder, "aggressive", recursive)
-
-    show_reports(conservative_report, aggressive_report)
-    for warning in conservative_report.warnings:
-        console.print(f"[yellow]Warning:[/yellow] {warning}")
-
     mode_choice = Prompt.ask(
         "Choose mode: 1 conservative recommended, 2 conservative max, 3 aggressive recommended, 4 aggressive max",
         choices=["1", "2", "3", "4"],
@@ -3824,6 +4274,25 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         "3": ("aggressive", "recommended"),
         "4": ("aggressive", "technical"),
     }[mode_choice]
+    print_command(
+        f"python .\\mediafs.py prepare {command_path(folder)}"
+        + (" --recursive" if recursive else "")
+    )
+
+    with console.status("Scanning folder and calculating maximum sizes..."):
+        conservative_report = build_prepare_report(folder, "conservative", recursive)
+        aggressive_report = build_prepare_report(
+            folder,
+            "aggressive",
+            recursive,
+        )
+
+    show_reports(conservative_report, aggressive_report)
+    for warning in (
+        aggressive_report.warnings if mode == "aggressive" else conservative_report.warnings
+    ):
+        console.print(f"[yellow]Warning:[/yellow] {warning}")
+
     selected_report = aggressive_report if mode == "aggressive" else conservative_report
     selected_max = (
         selected_report.technical_total
@@ -3909,10 +4378,13 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
                 if output_policy == "replace"
                 else []
             )
-        console.print(f"[green]Done.[/green] Created {len(created_spans)} writable span(s).")
-        for span in created_spans:
+        console.print(
+            f"[green]Done.[/green] Created {format_bytes(sum(span.length for span in created_spans))} "
+            f"across {len(created_spans)} writable span(s)."
+        )
+        for path, carrier_type, count, total in summarize_spans(created_spans):
             console.print(
-                f"  {rich_path(span.file_path)} - {format_bytes(span.length)} at offset {span.offset}"
+                f"  {rich_path(path)} - {format_bytes(total)} across {count} span(s), type={carrier_type}"
             )
         if replaced_sources:
             console.print("Removed original source videos:")
@@ -4041,7 +4513,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 self.query_one("#folder", Input).value = str(self.app.folder)
             self.query_one("#recursive", Checkbox).value = self.app.recursive
             self.write_log("This screen only scans and estimates. It does not create files.")
-            self.write_log("Clean-folder warning: avoid generated * archive*.mkv, * 480p.mkv, and * soundtrack.flac files.")
+            self.write_log("Clean-folder warning: avoid generated * archive*.mkv and * 480p.mkv files.")
 
         def on_button_pressed(self, event) -> None:
             if event.button.id == "scan":
@@ -4262,10 +4734,10 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                     self.write_log("No carriers were created.")
                 else:
                     self.write_log("DONE: Carrier creation finished.")
-                for span in created_spans:
+                for path, carrier_type, count, total in summarize_spans(created_spans):
                     self.write_log(
-                        f"Created: {format_path(span.file_path)} "
-                        f"{format_bytes(span.length)} at offset {span.offset}"
+                        f"Created: {format_path(path)} {format_bytes(total)} "
+                        f"across {count} span(s), type={carrier_type}"
                     )
 
             self.run_background("Creating carriers", target, success)
@@ -4391,7 +4863,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
             self.command_log(
                 f"python .\\mediafs.py mount {format_path(self.app.folder)} {mountpoint}"
-                f"{' --recursive' if self.app.recursive else ''} --include-mkv-void --include-pcm --include-mp4-free --include-mp4-uuid"
+                f"{' --recursive' if self.app.recursive else ''} --include-mkv-void --include-mkv-pcm --include-pcm --include-mp4-free --include-mp4-uuid"
             )
 
             def target():
@@ -4405,6 +4877,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                     include_mp4_free=True,
                     include_mp4_uuid=True,
                     include_mkv_void=True,
+                    include_mkv_pcm=True,
                     verbose=False,
                 )
                 fs.start()
@@ -4505,7 +4978,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 self.guide(
                     "Step 1 of 7: Choose the folder with your clean source media.\n\n"
                     "Use a folder with normal videos/audio. For testing, avoid old generated "
-                    "files like archive.mkv, 480p.mkv, or soundtrack.flac.\n\n"
+                    "files like archive.mkv or 480p.mkv.\n\n"
                     "Press Continue to scan the folder and calculate maximum sizes."
                 )
                 if self.app.folder is not None:
@@ -4743,9 +5216,10 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             def success(created_spans: list[Span]) -> None:
                 self.app.created_spans = created_spans
                 self.write_log("DONE: Carrier creation finished.")
-                for span in created_spans:
+                for path, carrier_type, count, total in summarize_spans(created_spans):
                     self.write_log(
-                        f"Created {format_bytes(span.length)} in {format_path(span.file_path)}"
+                        f"Created {format_bytes(total)} in {format_path(path)} "
+                        f"across {count} span(s), type={carrier_type}"
                     )
                 self.transition("format_label")
 
@@ -4782,7 +5256,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             self.clean_log()
             self.command_log(
                 f"python .\\mediafs.py mount {format_path(self.app.folder)} {self.mountpoint} "
-                "--recursive --include-mkv-void --include-pcm --include-mp4-free --include-mp4-uuid"
+                "--recursive --include-mkv-void --include-mkv-pcm --include-pcm --include-mp4-free --include-mp4-uuid"
             )
 
             def target():
@@ -4796,6 +5270,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                     include_mp4_free=True,
                     include_mp4_uuid=True,
                     include_mkv_void=True,
+                    include_mkv_pcm=True,
                     verbose=False,
                 )
                 fs.start()
@@ -4910,6 +5385,11 @@ def add_volume_arguments(parser: argparse.ArgumentParser) -> None:
         "--include-mkv-void",
         action="store_true",
         help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
+    )
+    parser.add_argument(
+        "--include-mkv-pcm",
+        action="store_true",
+        help="include fake PCM translation/commentary track spans in prepared MKV files",
     )
 
 
@@ -5053,23 +5533,9 @@ def build_parser() -> argparse.ArgumentParser:
     prepare_carriers.add_argument(
         "--ffmpeg",
         default="ffmpeg",
-        help="ffmpeg executable for audio extraction workflows",
+        help="ffmpeg executable for remux/proxy MKV workflows",
     )
     prepare_carriers.set_defaults(func=prepare_carriers_command)
-
-    flac_add_padding = subparsers.add_parser(
-        "flac-add-padding",
-        help="copy a FLAC and append legal PADDING metadata blocks",
-    )
-    flac_add_padding.add_argument("input", help="source native FLAC file")
-    flac_add_padding.add_argument("output", help="new FLAC file to create")
-    flac_add_padding.add_argument(
-        "--padding-size",
-        required=True,
-        type=parse_size,
-        help="padding payload to add, e.g. 64MB, 512MB, 1GB",
-    )
-    flac_add_padding.set_defaults(func=flac_add_padding_command)
 
     wav_create = subparsers.add_parser(
         "wav-create-carrier",
@@ -5177,6 +5643,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
     )
+    span_info.add_argument(
+        "--include-mkv-pcm",
+        action="store_true",
+        help="include fake PCM translation/commentary track spans in prepared MKV files",
+    )
     span_info.set_defaults(func=span_info_command)
 
     crypto_format = subparsers.add_parser(
@@ -5214,6 +5685,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-mkv-void",
         action="store_true",
         help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
+    )
+    crypto_format.add_argument(
+        "--include-mkv-pcm",
+        action="store_true",
+        help="include fake PCM translation/commentary track spans in prepared MKV files",
     )
     crypto_format.add_argument(
         "--label",
@@ -5262,6 +5738,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-mkv-void",
         action="store_true",
         help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
+    )
+    crypto_open.add_argument(
+        "--include-mkv-pcm",
+        action="store_true",
+        help="include fake PCM translation/commentary track spans in prepared MKV files",
     )
     crypto_open.set_defaults(func=crypto_open_command)
 
@@ -5337,6 +5818,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-mkv-void",
         action="store_true",
         help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
+    )
+    mount.add_argument(
+        "--include-mkv-pcm",
+        action="store_true",
+        help="include fake PCM translation/commentary track spans in prepared MKV files",
     )
     mount.add_argument(
         "--label",
