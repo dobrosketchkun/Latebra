@@ -16,6 +16,7 @@ import logging
 import json
 import os
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -33,6 +34,13 @@ MIB = 1024 * 1024
 GIB = 1024 * MIB
 FLAC_METADATA_HEADER_SIZE = 4
 FLAC_MAX_METADATA_BLOCK_SIZE = 0xFFFFFF
+WAV_HEADER_SIZE = 44
+WAV_MAX_RIFF_SIZE = 0xFFFFFFFF
+MP4_MAX_BOX_SIZE = 0xFFFFFFFF
+MEDIAFS_MP4_UUID = bytes.fromhex("7f4f8d6f8f5b4f7aa6b04fd4a6d4d601")
+EBML_HEADER_ID = bytes.fromhex("1A45DFA3")
+MKV_SEGMENT_ID = bytes.fromhex("18538067")
+MKV_VOID_ID = bytes.fromhex("EC")
 DEFAULT_BLOCK_SIZE = 4096
 COPY_BUFFER_SIZE = 1024 * 1024
 CRYPTO_MAGIC = b"MFSCRYPT"
@@ -50,6 +58,14 @@ SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * MIB
 DEFAULT_VOLUME_LABEL = "MediaFS"
 DEFAULT_SDDL = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
+GENERATED_SOURCE_SUFFIXES = (
+    " archive",
+    " audio master",
+    " soundtrack",
+    " 480p",
+    " 460p",
+    " edited",
+)
 
 VIDEO_EXTENSIONS = {
     ".3gp",
@@ -286,6 +302,38 @@ class PrepareReport:
     @property
     def required_tools(self) -> tuple[str, ...]:
         tools = {tool for strategy in self.strategies for tool in strategy.tools}
+        return tuple(sorted(tools))
+
+
+@dataclass(frozen=True)
+class PlannedCarrier:
+    strategy: CarrierStrategy
+    planned_bytes: int
+    capacity_basis: str
+
+
+@dataclass
+class PreparationPlan:
+    folder: Path
+    mode: str
+    recursive: bool
+    requested_bytes: int
+    capacity_basis: str
+    selected: list[PlannedCarrier] = field(default_factory=list)
+    skipped: list[CarrierStrategy] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def planned_total(self) -> int:
+        return sum(carrier.planned_bytes for carrier in self.selected)
+
+    @property
+    def gap(self) -> int:
+        return max(0, self.requested_bytes - self.planned_total)
+
+    @property
+    def required_tools(self) -> tuple[str, ...]:
+        tools = {tool for carrier in self.selected for tool in carrier.strategy.tools}
         return tuple(sorted(tools))
 
 
@@ -595,6 +643,12 @@ def open_encrypted_volume(store: SpanStore, password: str) -> EncryptedVolume:
         SUPERBLOCK_BLOCK_INDEX,
     )
     superblock = load_compact_json(plaintext)
+    if superblock.get("block_size") != store.block_size:
+        raise ValueError("current block size does not match formatted volume")
+    if superblock.get("block_count") != store.block_count:
+        raise ValueError("current span set does not match formatted volume block count")
+    if superblock.get("span_count") != len(store.spans):
+        raise ValueError("current span set does not match formatted volume span count")
     salt = bytes.fromhex(public_header["salt"])
     volume_id = bytes.fromhex(public_header["volume_id"])
     keys = derive_crypto_keys(
@@ -694,6 +748,14 @@ def validate_mediafs_name(name: str) -> str:
     if "/" in normalized:
         raise ValueError("phase 5 filesystem is flat; nested paths are not supported yet")
     return normalized
+
+
+def normalize_created_mediafs_name(name: str) -> str:
+    name = validate_mediafs_name(name)
+    stem, dot, suffix = name.partition(".")
+    if dot and name.upper() == name and stem and suffix:
+        return name.lower()
+    return name
 
 
 def resolve_mediafs_name(metadata: dict, name: str) -> str:
@@ -975,6 +1037,10 @@ def create_media_file_system(
     label: str = DEFAULT_VOLUME_LABEL,
     recursive: bool = True,
     block_size: int = DEFAULT_BLOCK_SIZE,
+    include_pcm: bool = False,
+    include_mp4_free: bool = False,
+    include_mp4_uuid: bool = False,
+    include_mkv_void: bool = False,
     verbose: bool = True,
     debug: bool = False,
 ):
@@ -1004,7 +1070,15 @@ def create_media_file_system(
     if verbose:
         logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 
-    store = open_span_store(folder, recursive, block_size)
+    store = open_span_store(
+        folder,
+        recursive,
+        block_size,
+        include_pcm=include_pcm,
+        include_mp4_free=include_mp4_free,
+        include_mp4_uuid=include_mp4_uuid,
+        include_mkv_void=include_mkv_void,
+    )
     volume = open_encrypted_volume(store, password)
 
     class MediaFileSystemOperations(BaseFileSystemOperations):
@@ -1110,6 +1184,7 @@ def create_media_file_system(
                 raise NTStatusAccessDenied() from exc
             if name is None:
                 raise NTStatusObjectNameCollision()
+            name = normalize_created_mediafs_name(name)
             if create_options & CREATE_FILE_CREATE_OPTIONS.FILE_DIRECTORY_FILE:
                 raise NTStatusAccessDenied()
             if mediafs_file_exists(self.volume, name):
@@ -1345,6 +1420,45 @@ def capture_carrier_identity(span: Span) -> CarrierIdentity:
             raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
         if marker != "fLaC":
             raise ValueError(f"FLAC padding span is not in a FLAC file: {span.file_path}")
+    elif span.carrier_type == "wav-pcm":
+        try:
+            with span.file_path.open("rb") as handle:
+                riff = handle.read(4)
+                handle.seek(8)
+                wave = handle.read(4)
+        except OSError as exc:
+            raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
+        marker = f"{riff.decode('ascii', errors='replace')}/{wave.decode('ascii', errors='replace')}"
+        if marker != "RIFF/WAVE":
+            raise ValueError(f"WAV PCM span is not in a RIFF/WAVE file: {span.file_path}")
+    elif span.carrier_type == "mp4-free":
+        try:
+            with span.file_path.open("rb") as handle:
+                box_size = int.from_bytes(handle.read(4), "big")
+                box_type = handle.read(4)
+        except OSError as exc:
+            raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
+        marker = box_type.decode("ascii", errors="replace")
+        if box_size < 8 or marker not in {"ftyp", "free", "skip"}:
+            raise ValueError(f"MP4 free span is not in an MP4-like file: {span.file_path}")
+    elif span.carrier_type == "mp4-uuid":
+        try:
+            with span.file_path.open("rb") as handle:
+                box_size = int.from_bytes(handle.read(4), "big")
+                box_type = handle.read(4)
+        except OSError as exc:
+            raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
+        marker = box_type.decode("ascii", errors="replace")
+        if box_size < 24 or marker not in {"ftyp", "uuid"}:
+            raise ValueError(f"MP4 uuid span is not in an MP4-like file: {span.file_path}")
+    elif span.carrier_type == "mkv-void":
+        try:
+            with span.file_path.open("rb") as handle:
+                marker = handle.read(4).hex()
+        except OSError as exc:
+            raise ValueError(f"cannot read carrier marker: {span.file_path}") from exc
+        if marker.lower() != EBML_HEADER_ID.hex().lower():
+            raise ValueError(f"MKV Void span is not in an EBML file: {span.file_path}")
 
     return CarrierIdentity(path=span.file_path.resolve(), size=size, marker=marker)
 
@@ -1425,6 +1539,8 @@ def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: 
         target.write(b"fLaC")
 
         for block in blocks:
+            if block.block_type == 1:
+                continue
             write_flac_metadata_block(
                 target,
                 block.block_type,
@@ -1452,6 +1568,663 @@ def create_flac_padding_copy(input_path: Path, output_path: Path, padding_size: 
             f"{created_span_bytes} != {padding_size}"
         )
     return created_spans
+
+
+def extract_audio_to_flac(input_path: Path, output_path: Path, ffmpeg_command: str = "ffmpeg") -> None:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg_command,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "flac",
+        "-n",
+        str(output_path),
+    ]
+    try:
+        subprocess.run(command, check=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f"ffmpeg executable not found: {ffmpeg_command}") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"ffmpeg failed to extract first audio stream from: {input_path}") from exc
+
+
+def create_flac_padding_carrier_from_source(
+    input_path: Path,
+    output_path: Path,
+    padding_size: int,
+    ffmpeg_command: str = "ffmpeg",
+) -> tuple[Span, ...]:
+    if input_path.resolve() == output_path.resolve():
+        raise ValueError("input and output must be different paths")
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    if input_path.suffix.lower() == ".flac":
+        return create_flac_padding_copy(input_path, output_path, padding_size)
+
+    temp_path = output_path.with_name(f"{output_path.stem}.audio-extract.tmp.flac")
+    if temp_path.exists():
+        raise FileExistsError(f"temporary extraction file already exists: {temp_path}")
+    try:
+        extract_audio_to_flac(input_path, temp_path, ffmpeg_command=ffmpeg_command)
+        return create_flac_padding_copy(temp_path, output_path, padding_size)
+    except Exception:
+        if output_path.exists():
+            output_path.unlink()
+        raise
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def create_wav_pcm_carrier(
+    output_path: Path,
+    data_size: int,
+    sample_rate: int = 48000,
+    channels: int = 2,
+    bits_per_sample: int = 16,
+) -> Span:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    if data_size <= 0:
+        raise ValueError("data size must be greater than zero")
+    if data_size % DEFAULT_BLOCK_SIZE != 0:
+        raise ValueError("data size must be a multiple of the logical block size")
+    if channels <= 0:
+        raise ValueError("channels must be greater than zero")
+    if sample_rate <= 0:
+        raise ValueError("sample rate must be greater than zero")
+    if bits_per_sample not in {8, 16, 24, 32}:
+        raise ValueError("bits per sample must be one of: 8, 16, 24, 32")
+    if data_size > WAV_MAX_RIFF_SIZE:
+        raise ValueError("standard RIFF/WAV data chunk is limited to 4 GiB")
+
+    block_align = channels * bits_per_sample // 8
+    if block_align <= 0:
+        raise ValueError("invalid PCM block alignment")
+    byte_rate = sample_rate * block_align
+    riff_size = 4 + (8 + 16) + (8 + data_size)
+    if riff_size > WAV_MAX_RIFF_SIZE:
+        raise ValueError("standard RIFF/WAV file size is limited to 4 GiB")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as handle:
+        handle.write(b"RIFF")
+        handle.write(riff_size.to_bytes(4, "little"))
+        handle.write(b"WAVE")
+        handle.write(b"fmt ")
+        handle.write((16).to_bytes(4, "little"))
+        handle.write((1).to_bytes(2, "little"))  # PCM
+        handle.write(channels.to_bytes(2, "little"))
+        handle.write(sample_rate.to_bytes(4, "little"))
+        handle.write(byte_rate.to_bytes(4, "little"))
+        handle.write(block_align.to_bytes(2, "little"))
+        handle.write(bits_per_sample.to_bytes(2, "little"))
+        handle.write(b"data")
+        handle.write(data_size.to_bytes(4, "little"))
+
+        remaining = data_size
+        zero_chunk = b"\0" * min(COPY_BUFFER_SIZE, data_size)
+        while remaining:
+            chunk_size = min(remaining, len(zero_chunk))
+            handle.write(zero_chunk[:chunk_size])
+            remaining -= chunk_size
+
+    spans = parse_wav_pcm_spans(output_path)
+    if len(spans) != 1 or spans[0].length != data_size:
+        raise ValueError("created WAV carrier span does not match requested size")
+    return spans[0]
+
+
+def parse_wav_pcm_spans(path: Path) -> tuple[Span, ...]:
+    spans: list[Span] = []
+    try:
+        with path.open("rb") as handle:
+            if handle.read(4) != b"RIFF":
+                return ()
+            handle.seek(8)
+            if handle.read(4) != b"WAVE":
+                return ()
+
+            offset = 12
+            data_index = 0
+            while True:
+                handle.seek(offset)
+                header = handle.read(8)
+                if len(header) != 8:
+                    return tuple(spans)
+                chunk_id = header[:4]
+                chunk_size = int.from_bytes(header[4:8], "little")
+                payload_offset = offset + 8
+                if chunk_id == b"data" and chunk_size > 0:
+                    spans.append(
+                        Span(
+                            file_path=path,
+                            offset=payload_offset,
+                            length=chunk_size,
+                            carrier_type="wav-pcm",
+                            carrier_id=f"{path.name}:data:{data_index}",
+                        )
+                    )
+                    data_index += 1
+                offset = payload_offset + chunk_size + (chunk_size % 2)
+    except OSError:
+        return ()
+
+
+def write_mp4_box_header(handle, box_type: bytes, payload_size: int) -> None:
+    if len(box_type) != 4:
+        raise ValueError("MP4 box type must be four bytes")
+    box_size = payload_size + 8
+    if box_size > MP4_MAX_BOX_SIZE:
+        raise ValueError("MP4 box is too large for a 32-bit size field")
+    handle.write(box_size.to_bytes(4, "big"))
+    handle.write(box_type)
+
+
+def ebml_vint_width(value: int) -> int:
+    if value < 0:
+        raise ValueError("EBML vint value must not be negative")
+    for width in range(1, 9):
+        if value <= (1 << (7 * width)) - 2:
+            return width
+    raise ValueError("EBML vint value is too large")
+
+
+def encode_ebml_size(value: int, width: int | None = None) -> bytes:
+    if width is None:
+        width = ebml_vint_width(value)
+    if not 1 <= width <= 8:
+        raise ValueError("EBML vint width must be between 1 and 8")
+    max_value = (1 << (7 * width)) - 2
+    if value > max_value:
+        raise ValueError("EBML vint value does not fit requested width")
+    marker = 1 << (7 * width)
+    return (marker | value).to_bytes(width, "big")
+
+
+def read_ebml_size(handle) -> tuple[int, int] | None:
+    first = handle.read(1)
+    if not first:
+        return None
+    first_byte = first[0]
+    mask = 0x80
+    width = 1
+    while width <= 8 and not (first_byte & mask):
+        mask >>= 1
+        width += 1
+    if width > 8:
+        return None
+    remaining = handle.read(width - 1)
+    if len(remaining) != width - 1:
+        return None
+    raw = bytes([first_byte]) + remaining
+    value = int.from_bytes(raw, "big") & ((1 << (7 * width)) - 1)
+    return value, width
+
+
+def read_ebml_id(handle) -> tuple[bytes, int] | None:
+    first = handle.read(1)
+    if not first:
+        return None
+    first_byte = first[0]
+    mask = 0x80
+    width = 1
+    while width <= 4 and not (first_byte & mask):
+        mask >>= 1
+        width += 1
+    if width > 4:
+        return None
+    remaining = handle.read(width - 1)
+    if len(remaining) != width - 1:
+        return None
+    return first + remaining, width
+
+
+def write_ebml_element(handle, element_id: bytes, payload: bytes) -> None:
+    handle.write(element_id)
+    handle.write(encode_ebml_size(len(payload)))
+    handle.write(payload)
+
+
+def build_minimal_ebml_header() -> bytes:
+    payload = bytearray()
+    payload += bytes.fromhex("4286") + encode_ebml_size(1) + b"\x01"  # EBMLVersion
+    payload += bytes.fromhex("42F7") + encode_ebml_size(1) + b"\x01"  # EBMLReadVersion
+    payload += bytes.fromhex("42F2") + encode_ebml_size(1) + b"\x04"  # EBMLMaxIDLength
+    payload += bytes.fromhex("42F3") + encode_ebml_size(1) + b"\x08"  # EBMLMaxSizeLength
+    payload += bytes.fromhex("4282") + encode_ebml_size(8) + b"matroska"  # DocType
+    payload += bytes.fromhex("4287") + encode_ebml_size(1) + b"\x04"  # DocTypeVersion
+    payload += bytes.fromhex("4285") + encode_ebml_size(1) + b"\x02"  # DocTypeReadVersion
+    return bytes(payload)
+
+
+def create_mkv_void_carrier(output_path: Path, void_size: int) -> Span:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    if void_size <= 0:
+        raise ValueError("void size must be greater than zero")
+    if void_size % DEFAULT_BLOCK_SIZE != 0:
+        raise ValueError("void size must be a multiple of the logical block size")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as handle:
+        write_ebml_element(handle, EBML_HEADER_ID, build_minimal_ebml_header())
+        segment_payload_size = len(MKV_VOID_ID) + len(encode_ebml_size(void_size, 8)) + void_size
+        handle.write(MKV_SEGMENT_ID)
+        handle.write(encode_ebml_size(segment_payload_size, 8))
+        handle.write(MKV_VOID_ID)
+        handle.write(encode_ebml_size(void_size, 8))
+
+        remaining = void_size
+        zero_chunk = b"\0" * min(COPY_BUFFER_SIZE, void_size)
+        while remaining:
+            chunk_size = min(remaining, len(zero_chunk))
+            handle.write(zero_chunk[:chunk_size])
+            remaining -= chunk_size
+
+    spans = parse_mkv_void_spans(output_path)
+    if len(spans) != 1 or spans[0].length != void_size:
+        raise ValueError("created MKV Void span does not match requested size")
+    return spans[0]
+
+
+def extract_first_ebml_element_size(path: Path) -> int:
+    with path.open("rb") as handle:
+        id_result = read_ebml_id(handle)
+        if id_result is None:
+            raise ValueError(f"not an EBML file: {path}")
+        element_id, id_width = id_result
+        if element_id != EBML_HEADER_ID:
+            raise ValueError(f"first EBML element is not a header: {path}")
+        size_result = read_ebml_size(handle)
+        if size_result is None:
+            raise ValueError(f"truncated EBML header: {path}")
+        element_size, size_width = size_result
+        return id_width + size_width + element_size
+
+
+def write_mkv_void_element(handle, void_size: int) -> None:
+    if void_size <= 0:
+        raise ValueError("void size must be greater than zero")
+    if void_size % DEFAULT_BLOCK_SIZE != 0:
+        raise ValueError("void size must be a multiple of the logical block size")
+    handle.write(MKV_VOID_ID)
+    handle.write(encode_ebml_size(void_size, 8))
+    remaining = void_size
+    zero_chunk = b"\0" * min(COPY_BUFFER_SIZE, void_size)
+    while remaining:
+        chunk_size = min(remaining, len(zero_chunk))
+        handle.write(zero_chunk[:chunk_size])
+        remaining -= chunk_size
+
+
+def copy_stream(source, target) -> None:
+    while True:
+        chunk = source.read(COPY_BUFFER_SIZE)
+        if not chunk:
+            return
+        target.write(chunk)
+
+
+def insert_mkv_void_after_header(input_path: Path, output_path: Path, void_size: int) -> Span:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    header_end = extract_first_ebml_element_size(input_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with input_path.open("rb") as source, output_path.open("wb") as target:
+        remaining_header = header_end
+        while remaining_header:
+            chunk = source.read(min(COPY_BUFFER_SIZE, remaining_header))
+            if not chunk:
+                raise ValueError(f"truncated EBML header while copying: {input_path}")
+            target.write(chunk)
+            remaining_header -= len(chunk)
+        write_mkv_void_element(target, void_size)
+        copy_stream(source, target)
+
+    spans = parse_mkv_void_spans(output_path)
+    matching_spans = tuple(span for span in spans if span.length == void_size)
+    if not matching_spans:
+        raise ValueError("created MKV Void span does not match requested size")
+    return matching_spans[0]
+
+
+def remux_to_mkv(input_path: Path, output_path: Path, ffmpeg_command: str = "ffmpeg") -> None:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg_command,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-f",
+        "matroska",
+        "-n",
+        str(output_path),
+    ]
+    try:
+        subprocess.run(command, check=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f"ffmpeg executable not found: {ffmpeg_command}") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"ffmpeg failed to remux source into MKV: {input_path}") from exc
+
+
+def encode_480p_proxy_mkv(
+    input_path: Path,
+    output_path: Path,
+    ffmpeg_command: str = "ffmpeg",
+) -> None:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg_command,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-map",
+        "0",
+        "-vf",
+        "scale=-2:480",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "medium",
+        "-crf",
+        "30",
+        "-c:a",
+        "copy",
+        "-c:s",
+        "copy",
+        "-f",
+        "matroska",
+        "-n",
+        str(output_path),
+    ]
+    try:
+        subprocess.run(command, check=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f"ffmpeg executable not found: {ffmpeg_command}") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"ffmpeg failed to encode 480p proxy MKV: {input_path}") from exc
+
+
+def create_mkv_void_carrier_from_source(
+    input_path: Path,
+    output_path: Path,
+    void_size: int,
+    ffmpeg_command: str = "ffmpeg",
+) -> Span:
+    if input_path.resolve() == output_path.resolve():
+        raise ValueError("input and output must be different paths")
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    temp_path = output_path.with_name(f"{output_path.stem}.remux.tmp.mkv")
+    if temp_path.exists():
+        raise FileExistsError(f"temporary remux file already exists: {temp_path}")
+    try:
+        remux_to_mkv(input_path, temp_path, ffmpeg_command=ffmpeg_command)
+        return insert_mkv_void_after_header(temp_path, output_path, void_size)
+    except Exception:
+        if output_path.exists():
+            output_path.unlink()
+        raise
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def create_aggressive_mkv_proxy_void_carrier_from_source(
+    input_path: Path,
+    output_path: Path,
+    void_size: int,
+    ffmpeg_command: str = "ffmpeg",
+) -> Span:
+    if input_path.resolve() == output_path.resolve():
+        raise ValueError("input and output must be different paths")
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    temp_path = output_path.with_name(f"{output_path.stem}.proxy.tmp.mkv")
+    if temp_path.exists():
+        raise FileExistsError(f"temporary proxy file already exists: {temp_path}")
+    try:
+        encode_480p_proxy_mkv(input_path, temp_path, ffmpeg_command=ffmpeg_command)
+        return insert_mkv_void_after_header(temp_path, output_path, void_size)
+    except Exception:
+        if output_path.exists():
+            output_path.unlink()
+        raise
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def parse_mkv_void_spans(path: Path) -> tuple[Span, ...]:
+    spans: list[Span] = []
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as handle:
+            void_index = 0
+            ranges_to_scan = [(0, file_size)]
+            while ranges_to_scan:
+                offset, end_offset = ranges_to_scan.pop()
+                if offset >= end_offset:
+                    continue
+                handle.seek(offset)
+                id_result = read_ebml_id(handle)
+                if id_result is None:
+                    continue
+                element_id, id_width = id_result
+                size_result = read_ebml_size(handle)
+                if size_result is None:
+                    continue
+                element_size, size_width = size_result
+                id_start = offset
+                payload_offset = id_start + id_width + size_width
+                next_offset = payload_offset + element_size
+                if next_offset > end_offset or next_offset <= offset:
+                    continue
+
+                if element_id == MKV_VOID_ID and element_size >= DEFAULT_BLOCK_SIZE:
+                    usable_size = element_size - (element_size % DEFAULT_BLOCK_SIZE)
+                    if usable_size == 0:
+                        ranges_to_scan.append((next_offset, end_offset))
+                        continue
+                    spans.append(
+                        Span(
+                            file_path=path,
+                            offset=payload_offset,
+                            length=usable_size,
+                            carrier_type="mkv-void",
+                            carrier_id=f"{path.name}:void:{void_index}",
+                        )
+                    )
+                    void_index += 1
+                elif element_id == MKV_SEGMENT_ID:
+                    ranges_to_scan.append((next_offset, end_offset))
+                    ranges_to_scan.append((payload_offset, next_offset))
+
+                ranges_to_scan.append((next_offset, end_offset))
+    except OSError:
+        return ()
+    return tuple(spans)
+
+
+def create_mp4_free_carrier(output_path: Path, free_size: int) -> Span:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    if free_size <= 0:
+        raise ValueError("free box size must be greater than zero")
+    if free_size % DEFAULT_BLOCK_SIZE != 0:
+        raise ValueError("free box size must be a multiple of the logical block size")
+    if free_size + 8 > MP4_MAX_BOX_SIZE:
+        raise ValueError("single MP4 free box is limited to just under 4 GiB")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as handle:
+        ftyp_payload = b"isom" + (0).to_bytes(4, "big") + b"isomiso2mp41"
+        write_mp4_box_header(handle, b"ftyp", len(ftyp_payload))
+        handle.write(ftyp_payload)
+
+        write_mp4_box_header(handle, b"free", free_size)
+        remaining = free_size
+        zero_chunk = b"\0" * min(COPY_BUFFER_SIZE, free_size)
+        while remaining:
+            chunk_size = min(remaining, len(zero_chunk))
+            handle.write(zero_chunk[:chunk_size])
+            remaining -= chunk_size
+
+        write_mp4_box_header(handle, b"mdat", 0)
+
+    spans = parse_mp4_free_spans(output_path)
+    if len(spans) != 1 or spans[0].length != free_size:
+        raise ValueError("created MP4 free span does not match requested size")
+    return spans[0]
+
+
+def create_mp4_uuid_carrier(output_path: Path, payload_size: int) -> Span:
+    if output_path.exists():
+        raise FileExistsError(f"output already exists: {output_path}")
+    if payload_size <= 0:
+        raise ValueError("uuid payload size must be greater than zero")
+    if payload_size % DEFAULT_BLOCK_SIZE != 0:
+        raise ValueError("uuid payload size must be a multiple of the logical block size")
+    if payload_size + 24 > MP4_MAX_BOX_SIZE:
+        raise ValueError("single MP4 uuid box is limited to just under 4 GiB")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("wb") as handle:
+        ftyp_payload = b"isom" + (0).to_bytes(4, "big") + b"isomiso2mp41"
+        write_mp4_box_header(handle, b"ftyp", len(ftyp_payload))
+        handle.write(ftyp_payload)
+
+        write_mp4_box_header(handle, b"uuid", len(MEDIAFS_MP4_UUID) + payload_size)
+        handle.write(MEDIAFS_MP4_UUID)
+        remaining = payload_size
+        zero_chunk = b"\0" * min(COPY_BUFFER_SIZE, payload_size)
+        while remaining:
+            chunk_size = min(remaining, len(zero_chunk))
+            handle.write(zero_chunk[:chunk_size])
+            remaining -= chunk_size
+
+        write_mp4_box_header(handle, b"mdat", 0)
+
+    spans = parse_mp4_uuid_spans(output_path)
+    if len(spans) != 1 or spans[0].length != payload_size:
+        raise ValueError("created MP4 uuid span does not match requested size")
+    return spans[0]
+
+
+def parse_mp4_free_spans(path: Path) -> tuple[Span, ...]:
+    spans: list[Span] = []
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as handle:
+            offset = 0
+            box_index = 0
+            while offset + 8 <= file_size:
+                handle.seek(offset)
+                size_bytes = handle.read(4)
+                box_type = handle.read(4)
+                if len(size_bytes) != 4 or len(box_type) != 4:
+                    return tuple(spans)
+                box_size = int.from_bytes(size_bytes, "big")
+                header_size = 8
+                if box_size == 1:
+                    large_size_bytes = handle.read(8)
+                    if len(large_size_bytes) != 8:
+                        return tuple(spans)
+                    box_size = int.from_bytes(large_size_bytes, "big")
+                    header_size = 16
+                elif box_size == 0:
+                    box_size = file_size - offset
+                if box_size < header_size:
+                    return tuple(spans)
+
+                payload_offset = offset + header_size
+                payload_size = box_size - header_size
+                if box_type in {b"free", b"skip"} and payload_size > 0:
+                    spans.append(
+                        Span(
+                            file_path=path,
+                            offset=payload_offset,
+                            length=payload_size,
+                            carrier_type="mp4-free",
+                            carrier_id=f"{path.name}:{box_type.decode('ascii')}:{box_index}",
+                        )
+                    )
+                    box_index += 1
+                offset += box_size
+    except OSError:
+        return ()
+    return tuple(spans)
+
+
+def parse_mp4_uuid_spans(path: Path) -> tuple[Span, ...]:
+    spans: list[Span] = []
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as handle:
+            offset = 0
+            box_index = 0
+            while offset + 8 <= file_size:
+                handle.seek(offset)
+                size_bytes = handle.read(4)
+                box_type = handle.read(4)
+                if len(size_bytes) != 4 or len(box_type) != 4:
+                    return tuple(spans)
+                box_size = int.from_bytes(size_bytes, "big")
+                header_size = 8
+                if box_size == 1:
+                    large_size_bytes = handle.read(8)
+                    if len(large_size_bytes) != 8:
+                        return tuple(spans)
+                    box_size = int.from_bytes(large_size_bytes, "big")
+                    header_size = 16
+                elif box_size == 0:
+                    box_size = file_size - offset
+                if box_size < header_size:
+                    return tuple(spans)
+
+                payload_offset = offset + header_size
+                payload_size = box_size - header_size
+                if box_type == b"uuid" and payload_size > len(MEDIAFS_MP4_UUID):
+                    handle.seek(payload_offset)
+                    user_type = handle.read(len(MEDIAFS_MP4_UUID))
+                    if user_type == MEDIAFS_MP4_UUID:
+                        spans.append(
+                            Span(
+                                file_path=path,
+                                offset=payload_offset + len(MEDIAFS_MP4_UUID),
+                                length=payload_size - len(MEDIAFS_MP4_UUID),
+                                carrier_type="mp4-uuid",
+                                carrier_id=f"{path.name}:uuid:{box_index}",
+                            )
+                        )
+                        box_index += 1
+                offset += box_size
+    except OSError:
+        return ()
+    return tuple(spans)
 
 
 def parse_flac_padding_spans(path: Path) -> tuple[Span, ...]:
@@ -1508,6 +2281,11 @@ def with_unique_name(path: Path, used_paths: set[Path]) -> Path:
         index += 1
     used_paths.add(candidate.resolve())
     return candidate
+
+
+def is_likely_generated_source(path: Path) -> bool:
+    stem = path.stem.lower()
+    return any(stem.endswith(suffix) for suffix in GENERATED_SOURCE_SUFFIXES)
 
 
 def estimate_flac_padding_copy(media: MediaFile) -> CarrierStrategy:
@@ -1674,17 +2452,215 @@ def build_prepare_report(folder: Path, mode: str, recursive: bool) -> PrepareRep
     return report
 
 
-def discover_existing_spans(folder: Path, recursive: bool) -> tuple[Span, ...]:
+def strategy_capacity(strategy: CarrierStrategy, capacity_basis: str) -> int:
+    if capacity_basis == "technical":
+        return strategy.technical_bytes
+    if capacity_basis == "recommended":
+        return strategy.recommended_bytes
+    raise ValueError(f"unknown capacity basis: {capacity_basis}")
+
+
+def strategy_priority(strategy: CarrierStrategy) -> tuple[int, int, str]:
+    type_priority = {
+        "mkv-void": 0,
+        "mp4-free": 1,
+        "mp4-uuid": 2,
+        "flac-padding": 3,
+        "wav-pcm": 4,
+        "image-private-chunk": 9,
+    }.get(strategy.carrier_type, 8)
+    is_existing = 1 if strategy.carrier_path.resolve() == strategy.source_path.resolve() else 0
+    return (is_existing, type_priority, str(strategy.carrier_path).lower())
+
+
+def build_preparation_plan(
+    folder: Path,
+    mode: str,
+    recursive: bool,
+    requested_bytes: int,
+    capacity_basis: str,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    include_generated_sources: bool = False,
+) -> PreparationPlan:
+    if requested_bytes <= 0:
+        raise ValueError("requested size must be greater than zero")
+    if block_size <= 0:
+        raise ValueError("block size must be greater than zero")
+
+    report = build_prepare_report(folder, mode, recursive)
+    plan = PreparationPlan(
+        folder=folder,
+        mode=mode,
+        recursive=recursive,
+        requested_bytes=(requested_bytes // block_size) * block_size,
+        capacity_basis=capacity_basis,
+        warnings=list(report.warnings),
+    )
+    if plan.requested_bytes == 0:
+        raise ValueError("requested size is smaller than one logical block")
+
+    candidate_strategies = report.strategies
+    if not include_generated_sources:
+        prepared_source_paths = {
+            span.file_path.resolve()
+            for span in discover_existing_spans(
+                folder,
+                recursive,
+                include_pcm=True,
+                include_mp4_free=True,
+                include_mp4_uuid=True,
+                include_mkv_void=True,
+            )
+        }
+        before_count = len(candidate_strategies)
+        candidate_strategies = [
+            strategy
+            for strategy in candidate_strategies
+            if not is_likely_generated_source(strategy.source_path)
+            and strategy.source_path.resolve() not in prepared_source_paths
+        ]
+        removed_count = before_count - len(candidate_strategies)
+        if removed_count:
+            plan.warnings.append(
+                f"Excluded {removed_count} likely generated/prepared source candidate(s). "
+                "Use --include-generated-sources to plan from them anyway."
+            )
+
+    candidates = sorted(
+        candidate_strategies,
+        key=lambda strategy: (
+            strategy_priority(strategy),
+            -strategy_capacity(strategy, capacity_basis),
+        ),
+    )
+
+    remaining = plan.requested_bytes
+    for strategy in candidates:
+        available = (strategy_capacity(strategy, capacity_basis) // block_size) * block_size
+        if available <= 0:
+            plan.skipped.append(strategy)
+            continue
+        if remaining <= 0:
+            plan.skipped.append(strategy)
+            continue
+        planned_bytes = min(available, remaining)
+        planned_bytes = (planned_bytes // block_size) * block_size
+        if planned_bytes <= 0:
+            plan.skipped.append(strategy)
+            continue
+        plan.selected.append(
+            PlannedCarrier(
+                strategy=strategy,
+                planned_bytes=planned_bytes,
+                capacity_basis=capacity_basis,
+            )
+        )
+        remaining -= planned_bytes
+
+    if plan.gap:
+        plan.warnings.append(
+            f"Requested size exceeds {capacity_basis} capacity by {format_bytes(plan.gap)}."
+        )
+    if mode == "aggressive":
+        plan.warnings.append(
+            "Aggressive preparation re-encodes lower-quality proxy copies only when run with "
+            "prepare-carriers --yes; originals stay untouched."
+        )
+    return plan
+
+
+def is_directly_buildable_planned_carrier(carrier: PlannedCarrier) -> bool:
+    strategy = carrier.strategy
+    if strategy.carrier_path.resolve() == strategy.source_path.resolve():
+        return False
+    return strategy.carrier_type in {"mkv-void", "flac-padding"}
+
+
+def create_direct_planned_carrier(carrier: PlannedCarrier, ffmpeg_command: str = "ffmpeg") -> tuple[Span, ...]:
+    strategy = carrier.strategy
+    if strategy.carrier_type == "mkv-void":
+        if strategy.name.startswith("Aggressive "):
+            return (
+                create_aggressive_mkv_proxy_void_carrier_from_source(
+                    strategy.source_path,
+                    strategy.carrier_path,
+                    carrier.planned_bytes,
+                    ffmpeg_command=ffmpeg_command,
+                ),
+            )
+        return (
+            create_mkv_void_carrier_from_source(
+                strategy.source_path,
+                strategy.carrier_path,
+                carrier.planned_bytes,
+                ffmpeg_command=ffmpeg_command,
+            ),
+        )
+    if strategy.carrier_type == "flac-padding":
+        return create_flac_padding_carrier_from_source(
+            strategy.source_path,
+            strategy.carrier_path,
+            carrier.planned_bytes,
+            ffmpeg_command=ffmpeg_command,
+        )
+    raise ValueError(f"planned carrier type is not directly buildable: {strategy.carrier_type}")
+
+
+def preflight_direct_carrier_creation(plan: PreparationPlan) -> None:
+    buildable = [carrier for carrier in plan.selected if is_directly_buildable_planned_carrier(carrier)]
+    existing_paths = [
+        carrier.strategy.carrier_path for carrier in buildable if carrier.strategy.carrier_path.exists()
+    ]
+    if existing_paths:
+        formatted = "\n".join(f"  - {format_path(path)}" for path in existing_paths)
+        raise ValueError(f"refusing to overwrite existing carrier file(s):\n{formatted}")
+
+
+def discover_existing_spans(
+    folder: Path,
+    recursive: bool,
+    include_pcm: bool = False,
+    include_mp4_free: bool = False,
+    include_mp4_uuid: bool = False,
+    include_mkv_void: bool = False,
+) -> tuple[Span, ...]:
     media_files, _unknown_files = discover_media(folder, recursive)
     spans: list[Span] = []
     for media in media_files:
         if media.path.suffix.lower() == ".flac":
             spans.extend(parse_flac_padding_spans(media.path))
+        if include_pcm and media.path.suffix.lower() in {".wav", ".wave"}:
+            spans.extend(parse_wav_pcm_spans(media.path))
+        if media.path.suffix.lower() in {".mp4", ".m4v"}:
+            if include_mp4_free:
+                spans.extend(parse_mp4_free_spans(media.path))
+            if include_mp4_uuid:
+                spans.extend(parse_mp4_uuid_spans(media.path))
+        if include_mkv_void and media.path.suffix.lower() in {".mkv", ".webm"}:
+            spans.extend(parse_mkv_void_spans(media.path))
     return tuple(sorted(spans, key=lambda span: (str(span.file_path).lower(), span.offset)))
 
 
-def open_span_store(folder: Path, recursive: bool, block_size: int) -> SpanStore:
-    return SpanStore(discover_existing_spans(folder, recursive), block_size=block_size)
+def open_span_store(
+    folder: Path,
+    recursive: bool,
+    block_size: int,
+    include_pcm: bool = False,
+    include_mp4_free: bool = False,
+    include_mp4_uuid: bool = False,
+    include_mkv_void: bool = False,
+) -> SpanStore:
+    return SpanStore(
+        discover_existing_spans(
+            folder,
+            recursive,
+            include_pcm=include_pcm,
+            include_mp4_free=include_mp4_free,
+            include_mp4_uuid=include_mp4_uuid,
+            include_mkv_void=include_mkv_void,
+        ),
+        block_size=block_size,
+    )
 
 
 def format_bytes(size: int) -> str:
@@ -1748,6 +2724,50 @@ def print_report(report: PrepareReport) -> None:
             print(f"    Note: {strategy.note}")
 
 
+def print_preparation_plan(plan: PreparationPlan) -> None:
+    print("MediaFS preparation plan")
+    print(f"Folder: {format_path(plan.folder)}")
+    print(f"Mode: {plan.mode}")
+    print(f"Recursive: {'yes' if plan.recursive else 'no'}")
+    print(f"Capacity basis: {plan.capacity_basis}")
+    print(f"Requested size: {format_bytes(plan.requested_bytes)}")
+    print(f"Planned writable: {format_bytes(plan.planned_total)}")
+    print(f"Remaining gap: {format_bytes(plan.gap)}")
+
+    if plan.required_tools:
+        print(f"Required tools: {', '.join(plan.required_tools)}")
+    else:
+        print("Required tools: none")
+
+    if plan.warnings:
+        print()
+        print("Warnings:")
+        for warning in plan.warnings:
+            print(f"  - {warning}")
+
+    print()
+    print("Selected carriers:")
+    if not plan.selected:
+        print("  (none)")
+    for index, carrier in enumerate(plan.selected, start=1):
+        strategy = carrier.strategy
+        available = strategy_capacity(strategy, plan.capacity_basis)
+        print(f"  [{index}] {strategy.name}")
+        print(f"      Source: {format_path(strategy.source_path)}")
+        print(f"      Carrier: {format_path(strategy.carrier_path)}")
+        print(f"      Type: {strategy.carrier_type}")
+        print(f"      Planned writable: {format_bytes(carrier.planned_bytes)}")
+        print(f"      {plan.capacity_basis.title()} available: {format_bytes(available)}")
+        if strategy.tools:
+            print(f"      Tools: {', '.join(strategy.tools)}")
+        if strategy.note:
+            print(f"      Note: {strategy.note}")
+
+    if plan.skipped:
+        print()
+        print(f"Skipped candidate carriers: {len(plan.skipped)}")
+
+
 def prepare_command(args: argparse.Namespace) -> int:
     folder = Path(args.folder).expanduser().resolve()
     if not folder.exists():
@@ -1757,6 +2777,95 @@ def prepare_command(args: argparse.Namespace) -> int:
 
     report = build_prepare_report(folder, args.mode, args.recursive)
     print_report(report)
+    return 0
+
+
+def prepare_plan_command(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+
+    try:
+        plan = build_preparation_plan(
+            folder=folder,
+            mode=args.mode,
+            recursive=args.recursive,
+            requested_bytes=args.size,
+            capacity_basis=args.capacity_basis,
+            block_size=args.block_size,
+            include_generated_sources=args.include_generated_sources,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print_preparation_plan(plan)
+    return 0
+
+
+def prepare_carriers_command(args: argparse.Namespace) -> int:
+    folder = Path(args.folder).expanduser().resolve()
+    if not folder.exists():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    if not folder.is_dir():
+        raise SystemExit(f"Path is not a folder: {folder}")
+
+    try:
+        plan = build_preparation_plan(
+            folder=folder,
+            mode=args.mode,
+            recursive=args.recursive,
+            requested_bytes=args.size,
+            capacity_basis=args.capacity_basis,
+            block_size=args.block_size,
+            include_generated_sources=args.include_generated_sources,
+        )
+        preflight_direct_carrier_creation(plan)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print_preparation_plan(plan)
+    buildable = [carrier for carrier in plan.selected if is_directly_buildable_planned_carrier(carrier)]
+    unsupported = [
+        carrier for carrier in plan.selected if not is_directly_buildable_planned_carrier(carrier)
+    ]
+
+    print()
+    print("Executable preparation:")
+    print(f"  Buildable now: {len(buildable)}")
+    print(f"  Not implemented yet: {len(unsupported)}")
+    if unsupported:
+        for carrier in unsupported:
+            print(
+                "  - "
+                f"{carrier.strategy.carrier_type}: {format_path(carrier.strategy.carrier_path)} "
+                f"({format_bytes(carrier.planned_bytes)})"
+            )
+    if not args.yes:
+        print()
+        print("No files were created. Rerun with --yes to create directly buildable carriers.")
+        return 0
+
+    created_spans: list[Span] = []
+    try:
+        for carrier in buildable:
+            created_spans.extend(
+                create_direct_planned_carrier(carrier, ffmpeg_command=args.ffmpeg)
+            )
+    except (OSError, ValueError, FileExistsError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print()
+    print("Created carriers:")
+    if not created_spans:
+        print("  (none)")
+    for span in created_spans:
+        print(
+            "  - "
+            f"{format_path(span.file_path)}: offset={span.offset}, "
+            f"length={format_bytes(span.length)}, type={span.carrier_type}"
+        )
     return 0
 
 
@@ -1788,6 +2897,62 @@ def flac_add_padding_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def wav_create_carrier_command(args: argparse.Namespace) -> int:
+    output_path = Path(args.output).expanduser().resolve()
+    try:
+        span = create_wav_pcm_carrier(
+            output_path,
+            args.data_size,
+            sample_rate=args.sample_rate,
+            channels=args.channels,
+            bits_per_sample=args.bits_per_sample,
+        )
+    except (OSError, ValueError, FileExistsError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Created WAV PCM carrier")
+    print(f"Output: {format_path(output_path)}")
+    print(f"Data size: {format_bytes(args.data_size)}")
+    print(f"Format: {args.channels} channel(s), {args.sample_rate} Hz, {args.bits_per_sample}-bit PCM")
+    print(f"Writable span: {span.carrier_id}")
+    print(f"  Offset: {span.offset}")
+    print(f"  Length: {format_bytes(span.length)}")
+    return 0
+
+
+def mp4_create_free_carrier_command(args: argparse.Namespace) -> int:
+    output_path = Path(args.output).expanduser().resolve()
+    try:
+        span = create_mp4_free_carrier(output_path, args.free_size)
+    except (OSError, ValueError, FileExistsError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Created MP4 free-box carrier")
+    print(f"Output: {format_path(output_path)}")
+    print(f"Free box size: {format_bytes(args.free_size)}")
+    print(f"Writable span: {span.carrier_id}")
+    print(f"  Offset: {span.offset}")
+    print(f"  Length: {format_bytes(span.length)}")
+    return 0
+
+
+def mp4_create_uuid_carrier_command(args: argparse.Namespace) -> int:
+    output_path = Path(args.output).expanduser().resolve()
+    try:
+        span = create_mp4_uuid_carrier(output_path, args.payload_size)
+    except (OSError, ValueError, FileExistsError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Created MP4 uuid-box carrier")
+    print(f"Output: {format_path(output_path)}")
+    print(f"UUID payload size: {format_bytes(args.payload_size)}")
+    print(f"UUID: {MEDIAFS_MP4_UUID.hex()}")
+    print(f"Writable span: {span.carrier_id}")
+    print(f"  Offset: {span.offset}")
+    print(f"  Length: {format_bytes(span.length)}")
+    return 0
+
+
 def span_info_command(args: argparse.Namespace) -> int:
     folder = Path(args.folder).expanduser().resolve()
     if not folder.exists():
@@ -1797,7 +2962,14 @@ def span_info_command(args: argparse.Namespace) -> int:
 
     try:
         store = SpanStore(
-            discover_existing_spans(folder, args.recursive),
+            discover_existing_spans(
+                folder,
+                args.recursive,
+                include_pcm=args.include_pcm,
+                include_mp4_free=args.include_mp4_free,
+                include_mp4_uuid=args.include_mp4_uuid,
+                include_mkv_void=args.include_mkv_void,
+            ),
             block_size=args.block_size,
         )
     except ValueError as exc:
@@ -1845,7 +3017,15 @@ def crypto_format_command(args: argparse.Namespace) -> int:
         )
 
     try:
-        store = open_span_store(folder, args.recursive, args.block_size)
+        store = open_span_store(
+            folder,
+            args.recursive,
+            args.block_size,
+            include_pcm=args.include_pcm,
+            include_mp4_free=args.include_mp4_free,
+            include_mp4_uuid=args.include_mp4_uuid,
+            include_mkv_void=args.include_mkv_void,
+        )
         password = prompt_password(confirm=True)
         encrypted_superblock = create_encrypted_superblock(store, args.label, password)
         store.write_block(SUPERBLOCK_BLOCK_INDEX, encrypted_superblock)
@@ -1875,7 +3055,15 @@ def crypto_open_command(args: argparse.Namespace) -> int:
         raise SystemExit(f"Path is not a folder: {folder}")
 
     try:
-        store = open_span_store(folder, args.recursive, args.block_size)
+        store = open_span_store(
+            folder,
+            args.recursive,
+            args.block_size,
+            include_pcm=args.include_pcm,
+            include_mp4_free=args.include_mp4_free,
+            include_mp4_uuid=args.include_mp4_uuid,
+            include_mkv_void=args.include_mkv_void,
+        )
         password = prompt_password(confirm=False)
         public_header, superblock = decrypt_superblock(store, password)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -1902,7 +3090,15 @@ def open_volume_from_args(args: argparse.Namespace) -> EncryptedVolume:
         raise SystemExit(f"Folder does not exist: {folder}")
     if not folder.is_dir():
         raise SystemExit(f"Path is not a folder: {folder}")
-    store = open_span_store(folder, args.recursive, args.block_size)
+    store = open_span_store(
+        folder,
+        args.recursive,
+        args.block_size,
+        include_pcm=args.include_pcm,
+        include_mp4_free=args.include_mp4_free,
+        include_mp4_uuid=args.include_mp4_uuid,
+        include_mkv_void=args.include_mkv_void,
+    )
     password = prompt_password(confirm=False)
     return open_encrypted_volume(store, password)
 
@@ -1990,6 +3186,10 @@ def mount_command(args: argparse.Namespace) -> int:
             label=args.label,
             recursive=args.recursive,
             block_size=args.block_size,
+            include_pcm=args.include_pcm,
+            include_mp4_free=args.include_mp4_free,
+            include_mp4_uuid=args.include_mp4_uuid,
+            include_mkv_void=args.include_mkv_void,
             verbose=args.verbose,
             debug=args.debug,
         )
@@ -2015,6 +3215,21 @@ def mount_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def mkv_create_void_carrier_command(args: argparse.Namespace) -> int:
+    output_path = Path(args.output).expanduser().resolve()
+    try:
+        void_size = args.void_size
+        span = create_mkv_void_carrier(output_path, void_size)
+    except (OSError, ValueError, FileExistsError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print("Created MKV Void carrier")
+    print(f"Output: {format_path(output_path)}")
+    print(f"Writable Void span: {format_bytes(span.length)} at offset {span.offset}")
+    print("Note: this creates a minimal MKV-like carrier with an EBML header and Void payload.")
+    return 0
+
+
 def add_volume_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("folder", help="folder containing prepared carrier files")
     parser.add_argument(
@@ -2027,6 +3242,26 @@ def add_volume_arguments(parser: argparse.ArgumentParser) -> None:
         type=parse_size,
         default=DEFAULT_BLOCK_SIZE,
         help="logical block size, default 4096",
+    )
+    parser.add_argument(
+        "--include-pcm",
+        action="store_true",
+        help="include WAV PCM data spans; only use with prepared PCM carrier files",
+    )
+    parser.add_argument(
+        "--include-mp4-free",
+        action="store_true",
+        help="include MP4 free/skip box spans; only use with prepared MP4 carrier files",
+    )
+    parser.add_argument(
+        "--include-mp4-uuid",
+        action="store_true",
+        help="include MediaFS MP4 uuid box spans; only use with prepared MP4 carrier files",
+    )
+    parser.add_argument(
+        "--include-mkv-void",
+        action="store_true",
+        help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
     )
 
 
@@ -2060,6 +3295,108 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.set_defaults(func=prepare_command)
 
+    prepare_plan = subparsers.add_parser(
+        "prepare-plan",
+        help="dry-run carrier selection for a requested concealed disk size",
+    )
+    prepare_plan.add_argument("folder", help="folder containing source media files")
+    prepare_plan.add_argument(
+        "--size",
+        required=True,
+        type=parse_size,
+        help="requested concealed disk size, e.g. 256MiB, 4GiB",
+    )
+    prepare_plan.add_argument(
+        "--mode",
+        choices=("conservative", "aggressive"),
+        default="conservative",
+        help="planning mode; aggressive may include quality-loss proxy estimates",
+    )
+    prepare_plan.add_argument(
+        "--aggressive",
+        action="store_true",
+        help="shortcut for --mode aggressive",
+    )
+    prepare_plan.add_argument(
+        "--capacity-basis",
+        choices=("recommended", "technical"),
+        default="recommended",
+        help="choose recommended naturalness limits or technical maximums",
+    )
+    prepare_plan.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    prepare_plan.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size for alignment, default 4096",
+    )
+    prepare_plan.add_argument(
+        "--include-generated-sources",
+        action="store_true",
+        help="allow likely prepared/generated carrier files to be used as planning sources",
+    )
+    prepare_plan.set_defaults(func=prepare_plan_command)
+
+    prepare_carriers = subparsers.add_parser(
+        "prepare-carriers",
+        help="create directly buildable carriers from a preparation plan",
+    )
+    prepare_carriers.add_argument("folder", help="folder containing source media files")
+    prepare_carriers.add_argument(
+        "--size",
+        required=True,
+        type=parse_size,
+        help="requested concealed disk size, e.g. 256MiB, 4GiB",
+    )
+    prepare_carriers.add_argument(
+        "--mode",
+        choices=("conservative", "aggressive"),
+        default="conservative",
+        help="planning mode; aggressive may include quality-loss proxy estimates",
+    )
+    prepare_carriers.add_argument(
+        "--aggressive",
+        action="store_true",
+        help="shortcut for --mode aggressive",
+    )
+    prepare_carriers.add_argument(
+        "--capacity-basis",
+        choices=("recommended", "technical"),
+        default="recommended",
+        help="choose recommended naturalness limits or technical maximums",
+    )
+    prepare_carriers.add_argument(
+        "--recursive",
+        action="store_true",
+        help="scan folder recursively",
+    )
+    prepare_carriers.add_argument(
+        "--block-size",
+        type=parse_size,
+        default=DEFAULT_BLOCK_SIZE,
+        help="logical block size for alignment, default 4096",
+    )
+    prepare_carriers.add_argument(
+        "--include-generated-sources",
+        action="store_true",
+        help="allow likely prepared/generated carrier files to be used as planning sources",
+    )
+    prepare_carriers.add_argument(
+        "--yes",
+        action="store_true",
+        help="create directly buildable carrier files",
+    )
+    prepare_carriers.add_argument(
+        "--ffmpeg",
+        default="ffmpeg",
+        help="ffmpeg executable for audio extraction workflows",
+    )
+    prepare_carriers.set_defaults(func=prepare_carriers_command)
+
     flac_add_padding = subparsers.add_parser(
         "flac-add-padding",
         help="copy a FLAC and append legal PADDING metadata blocks",
@@ -2073,6 +3410,76 @@ def build_parser() -> argparse.ArgumentParser:
         help="padding payload to add, e.g. 64MiB, 512MiB, 1GiB",
     )
     flac_add_padding.set_defaults(func=flac_add_padding_command)
+
+    wav_create = subparsers.add_parser(
+        "wav-create-carrier",
+        help="create a plausible PCM WAV file whose data chunk is a writable span",
+    )
+    wav_create.add_argument("output", help="new WAV file to create")
+    wav_create.add_argument(
+        "--data-size",
+        required=True,
+        type=parse_size,
+        help="PCM data chunk size, e.g. 64MiB, 512MiB, 1GiB",
+    )
+    wav_create.add_argument(
+        "--sample-rate",
+        type=int,
+        default=48000,
+        help="PCM sample rate, default 48000",
+    )
+    wav_create.add_argument(
+        "--channels",
+        type=int,
+        default=2,
+        help="PCM channel count, default 2",
+    )
+    wav_create.add_argument(
+        "--bits-per-sample",
+        type=int,
+        default=16,
+        help="PCM bits per sample, default 16",
+    )
+    wav_create.set_defaults(func=wav_create_carrier_command)
+
+    mp4_create = subparsers.add_parser(
+        "mp4-create-free-carrier",
+        help="create an MP4-like file containing a large writable free box",
+    )
+    mp4_create.add_argument("output", help="new MP4 file to create")
+    mp4_create.add_argument(
+        "--free-size",
+        required=True,
+        type=parse_size,
+        help="MP4 free box payload size, e.g. 64MiB, 512MiB, 1GiB",
+    )
+    mp4_create.set_defaults(func=mp4_create_free_carrier_command)
+
+    mp4_uuid_create = subparsers.add_parser(
+        "mp4-create-uuid-carrier",
+        help="create an MP4-like file containing a large writable uuid box",
+    )
+    mp4_uuid_create.add_argument("output", help="new MP4 file to create")
+    mp4_uuid_create.add_argument(
+        "--payload-size",
+        required=True,
+        type=parse_size,
+        help="MP4 uuid box payload size, e.g. 64MiB, 512MiB, 1GiB",
+    )
+    mp4_uuid_create.set_defaults(func=mp4_create_uuid_carrier_command)
+
+    mkv_void_create = subparsers.add_parser(
+        "mkv-create-void-carrier",
+        help="create a minimal MKV-like file containing a large writable Void element",
+    )
+    mkv_void_create.add_argument("output", help="new MKV file to create")
+    mkv_void_create.add_argument(
+        "--void-size",
+        required=True,
+        type=parse_size,
+        help="MKV Void payload size, e.g. 64MiB, 512MiB, 1GiB",
+    )
+    mkv_void_create.set_defaults(func=mkv_create_void_carrier_command)
 
     span_info = subparsers.add_parser(
         "span-info",
@@ -2089,6 +3496,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_size,
         default=DEFAULT_BLOCK_SIZE,
         help="logical block size, default 4096",
+    )
+    span_info.add_argument(
+        "--include-pcm",
+        action="store_true",
+        help="include WAV PCM data spans; only use with prepared PCM carrier files",
+    )
+    span_info.add_argument(
+        "--include-mp4-free",
+        action="store_true",
+        help="include MP4 free/skip box spans; only use with prepared MP4 carrier files",
+    )
+    span_info.add_argument(
+        "--include-mp4-uuid",
+        action="store_true",
+        help="include MediaFS MP4 uuid box spans; only use with prepared MP4 carrier files",
+    )
+    span_info.add_argument(
+        "--include-mkv-void",
+        action="store_true",
+        help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
     )
     span_info.set_defaults(func=span_info_command)
 
@@ -2107,6 +3534,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_size,
         default=DEFAULT_BLOCK_SIZE,
         help="logical block size, default 4096",
+    )
+    crypto_format.add_argument(
+        "--include-pcm",
+        action="store_true",
+        help="include WAV PCM data spans; only use with prepared PCM carrier files",
+    )
+    crypto_format.add_argument(
+        "--include-mp4-free",
+        action="store_true",
+        help="include MP4 free/skip box spans; only use with prepared MP4 carrier files",
+    )
+    crypto_format.add_argument(
+        "--include-mp4-uuid",
+        action="store_true",
+        help="include MediaFS MP4 uuid box spans; only use with prepared MP4 carrier files",
+    )
+    crypto_format.add_argument(
+        "--include-mkv-void",
+        action="store_true",
+        help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
     )
     crypto_format.add_argument(
         "--label",
@@ -2135,6 +3582,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_size,
         default=DEFAULT_BLOCK_SIZE,
         help="logical block size, default 4096",
+    )
+    crypto_open.add_argument(
+        "--include-pcm",
+        action="store_true",
+        help="include WAV PCM data spans; only use with prepared PCM carrier files",
+    )
+    crypto_open.add_argument(
+        "--include-mp4-free",
+        action="store_true",
+        help="include MP4 free/skip box spans; only use with prepared MP4 carrier files",
+    )
+    crypto_open.add_argument(
+        "--include-mp4-uuid",
+        action="store_true",
+        help="include MediaFS MP4 uuid box spans; only use with prepared MP4 carrier files",
+    )
+    crypto_open.add_argument(
+        "--include-mkv-void",
+        action="store_true",
+        help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
     )
     crypto_open.set_defaults(func=crypto_open_command)
 
@@ -2190,6 +3657,26 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_size,
         default=DEFAULT_BLOCK_SIZE,
         help="logical block size, default 4096",
+    )
+    mount.add_argument(
+        "--include-pcm",
+        action="store_true",
+        help="include WAV PCM data spans; only use with prepared PCM carrier files",
+    )
+    mount.add_argument(
+        "--include-mp4-free",
+        action="store_true",
+        help="include MP4 free/skip box spans; only use with prepared MP4 carrier files",
+    )
+    mount.add_argument(
+        "--include-mp4-uuid",
+        action="store_true",
+        help="include MediaFS MP4 uuid box spans; only use with prepared MP4 carrier files",
+    )
+    mount.add_argument(
+        "--include-mkv-void",
+        action="store_true",
+        help="include MKV/WebM Void spans; only use with prepared MKV carrier files",
     )
     mount.add_argument(
         "--label",
