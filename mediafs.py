@@ -64,6 +64,9 @@ GENERATED_SOURCE_SUFFIXES = (
     " soundtrack",
     " 480p",
     " 460p",
+    " 480p.proxy.tmp",
+    " 460p.proxy.tmp",
+    " proxy.tmp",
     " edited",
 )
 
@@ -174,12 +177,25 @@ class SpanStore:
         self.usable_size = (self.total_size // block_size) * block_size
         self.block_count = self.usable_size // block_size
         self.identities = tuple(capture_carrier_identity(span) for span in self.spans)
+        self._validated = False
+        self._handles: dict[Path, object] = {}
 
     def validate(self) -> None:
+        if self._validated:
+            return
         for identity, span in zip(self.identities, self.spans):
             current = capture_carrier_identity(span)
             if current != identity:
                 raise ValueError(f"carrier changed since span store creation: {span.file_path}")
+        self._validated = True
+
+    def _handle_for(self, path: Path):
+        resolved = path.resolve()
+        handle = self._handles.get(resolved)
+        if handle is None:
+            handle = path.open("r+b")
+            self._handles[resolved] = handle
+        return handle
 
     def locate(self, offset: int, length: int) -> tuple[SpanLocation, ...]:
         if offset < 0:
@@ -223,9 +239,9 @@ class SpanStore:
         self.validate()
         chunks: list[bytes] = []
         for location in self.locate(offset, length):
-            with location.span.file_path.open("rb") as handle:
-                handle.seek(location.span.offset + location.span_offset)
-                chunk = handle.read(location.length)
+            handle = self._handle_for(location.span.file_path)
+            handle.seek(location.span.offset + location.span_offset)
+            chunk = handle.read(location.length)
             if len(chunk) != location.length:
                 raise OSError(f"short read from carrier: {location.span.file_path}")
             chunks.append(chunk)
@@ -236,9 +252,9 @@ class SpanStore:
         data_offset = 0
         for location in self.locate(offset, len(data)):
             chunk = data[data_offset : data_offset + location.length]
-            with location.span.file_path.open("r+b") as handle:
-                handle.seek(location.span.offset + location.span_offset)
-                handle.write(chunk)
+            handle = self._handle_for(location.span.file_path)
+            handle.seek(location.span.offset + location.span_offset)
+            handle.write(chunk)
             data_offset += location.length
         return len(data)
 
@@ -251,15 +267,14 @@ class SpanStore:
         return self.write(block_index * self.block_size, data)
 
     def flush(self) -> None:
-        flushed: set[Path] = set()
-        for span in self.spans:
-            resolved = span.file_path.resolve()
-            if resolved in flushed:
-                continue
-            with span.file_path.open("r+b") as handle:
-                handle.flush()
-                os.fsync(handle.fileno())
-            flushed.add(resolved)
+        for handle in self._handles.values():
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def close(self) -> None:
+        for handle in self._handles.values():
+            handle.close()
+        self._handles.clear()
 
 
 @dataclass(frozen=True)
@@ -769,6 +784,49 @@ def resolve_mediafs_name(metadata: dict, name: str) -> str:
     raise ValueError(f"file not found: {name}")
 
 
+def compress_block_extents(blocks: list[int]) -> list[list[int]]:
+    if not blocks:
+        return []
+
+    extents: list[list[int]] = []
+    start = blocks[0]
+    previous = blocks[0]
+    length = 1
+    for block_index in blocks[1:]:
+        if block_index == previous + 1:
+            length += 1
+        else:
+            extents.append([start, length])
+            start = block_index
+            length = 1
+        previous = block_index
+    extents.append([start, length])
+    return extents
+
+
+def iter_entry_blocks(entry: dict):
+    if "extents" in entry:
+        for start, length in entry["extents"]:
+            yield from range(start, start + length)
+        return
+    yield from entry.get("blocks", [])
+
+
+def entry_block_count(entry: dict) -> int:
+    if "extents" in entry:
+        return sum(length for _start, length in entry["extents"])
+    return len(entry.get("blocks", []))
+
+
+def entry_blocks(entry: dict) -> list[int]:
+    return list(iter_entry_blocks(entry))
+
+
+def update_entry_blocks(entry: dict, blocks: list[int]) -> None:
+    entry.pop("blocks", None)
+    entry["extents"] = compress_block_extents(blocks)
+
+
 def mediafs_name_exists(metadata: dict, name: str) -> bool:
     try:
         resolve_mediafs_name(metadata, name)
@@ -780,7 +838,7 @@ def mediafs_name_exists(metadata: dict, name: str) -> bool:
 def used_data_blocks(metadata: dict) -> set[int]:
     used: set[int] = set()
     for entry in metadata["files"].values():
-        used.update(entry["blocks"])
+        used.update(iter_entry_blocks(entry))
     return used
 
 
@@ -820,7 +878,7 @@ def put_mediafs_file(volume: EncryptedVolume, source_path: Path, name: str) -> d
 
     entry = {
         "size": file_size,
-        "blocks": blocks,
+        "extents": compress_block_extents(blocks),
         "created_at": int(time.time()),
         "updated_at": int(time.time()),
     }
@@ -843,7 +901,7 @@ def get_mediafs_file(volume: EncryptedVolume, name: str, output_path: Path) -> d
     output_path.parent.mkdir(parents=True, exist_ok=True)
     remaining = entry["size"]
     with output_path.open("wb") as output:
-        for block_index in entry["blocks"]:
+        for block_index in iter_entry_blocks(entry):
             plaintext = decrypt_volume_block(volume, block_index)
             chunk = plaintext[: min(remaining, volume.plaintext_block_size)]
             output.write(chunk)
@@ -879,7 +937,7 @@ def read_mediafs_file_bytes(volume: EncryptedVolume, name: str) -> bytes:
 
     chunks: list[bytes] = []
     remaining = entry["size"]
-    for block_index in entry["blocks"]:
+    for block_index in iter_entry_blocks(entry):
         plaintext = decrypt_volume_block(volume, block_index)
         chunk = plaintext[: min(remaining, volume.plaintext_block_size)]
         chunks.append(chunk)
@@ -889,7 +947,76 @@ def read_mediafs_file_bytes(volume: EncryptedVolume, name: str) -> bytes:
     return b"".join(chunks)
 
 
-def write_mediafs_file_bytes(volume: EncryptedVolume, name: str, data: bytes) -> dict:
+def read_file_range_from_blocks(
+    volume: EncryptedVolume,
+    blocks: list[int],
+    file_size: int,
+    offset: int,
+    length: int,
+) -> bytes:
+    if offset < 0 or length < 0:
+        raise ValueError("offset and length must not be negative")
+    if length == 0 or offset >= file_size:
+        return b""
+
+    plaintext_block_size = volume.plaintext_block_size
+    end = min(file_size, offset + length)
+    chunks: list[bytes] = []
+    cursor = offset
+    while cursor < end:
+        file_block_index = cursor // plaintext_block_size
+        if file_block_index >= len(blocks):
+            break
+        block_offset = cursor % plaintext_block_size
+        chunk_size = min(end - cursor, plaintext_block_size - block_offset)
+        plaintext = decrypt_volume_block(volume, blocks[file_block_index])
+        chunks.append(plaintext[block_offset : block_offset + chunk_size])
+        cursor += chunk_size
+    return b"".join(chunks)
+
+
+def write_file_range_to_blocks(
+    volume: EncryptedVolume,
+    blocks: list[int],
+    offset: int,
+    data: bytes,
+) -> None:
+    if offset < 0:
+        raise ValueError("offset must not be negative")
+    if not data:
+        return
+
+    plaintext_block_size = volume.plaintext_block_size
+    cursor = offset
+    data_offset = 0
+    while data_offset < len(data):
+        file_block_index = cursor // plaintext_block_size
+        block_offset = cursor % plaintext_block_size
+        chunk_size = min(len(data) - data_offset, plaintext_block_size - block_offset)
+        block_index = blocks[file_block_index]
+        chunk = data[data_offset : data_offset + chunk_size]
+
+        if block_offset == 0 and chunk_size == plaintext_block_size:
+            write_volume_block(volume, block_index, chunk)
+        else:
+            try:
+                plaintext = bytearray(decrypt_volume_block(volume, block_index))
+            except ValueError:
+                plaintext = bytearray(plaintext_block_size)
+            plaintext[block_offset : block_offset + chunk_size] = chunk
+            write_volume_block(volume, block_index, bytes(plaintext))
+
+        cursor += chunk_size
+        data_offset += chunk_size
+
+
+def write_mediafs_file_bytes(
+    volume: EncryptedVolume,
+    name: str,
+    data: bytes,
+    *,
+    flush: bool = True,
+) -> dict:
     name = validate_mediafs_name(name)
     metadata = load_fs_metadata(volume)
     try:
@@ -910,25 +1037,68 @@ def write_mediafs_file_bytes(volume: EncryptedVolume, name: str, data: bytes) ->
     now = int(time.time())
     entry = {
         "size": len(data),
-        "blocks": blocks,
+        "extents": compress_block_extents(blocks),
         "created_at": old_entry["created_at"] if old_entry else now,
         "updated_at": now,
     }
     metadata["files"][storage_name] = entry
     save_fs_metadata(volume, metadata)
-    volume.store.flush()
+    if flush:
+        volume.store.flush()
     return entry
 
 
-def resize_mediafs_file(volume: EncryptedVolume, name: str, size: int) -> dict:
+def resize_mediafs_file(
+    volume: EncryptedVolume,
+    name: str,
+    size: int,
+    *,
+    flush: bool = True,
+) -> dict:
     if size < 0:
         raise ValueError("file size must not be negative")
-    current = read_mediafs_file_bytes(volume, name) if mediafs_file_exists(volume, name) else b""
-    if size < len(current):
-        data = current[:size]
-    else:
-        data = current + b"\0" * (size - len(current))
-    return write_mediafs_file_bytes(volume, name, data)
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        storage_name = resolve_mediafs_name(metadata, name)
+    except ValueError:
+        storage_name = name
+
+    now = int(time.time())
+    entry = metadata["files"].get(storage_name)
+    if entry is None:
+        entry = {
+            "size": 0,
+            "extents": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+        metadata["files"][storage_name] = entry
+
+    old_size = entry["size"]
+    blocks = entry_blocks(entry)
+    old_block_count = len(blocks)
+    new_block_count = (size + volume.plaintext_block_size - 1) // volume.plaintext_block_size
+
+    if new_block_count < old_block_count:
+        blocks = blocks[:new_block_count]
+    elif new_block_count > old_block_count:
+        new_blocks = allocate_data_blocks(volume, metadata, new_block_count - old_block_count)
+        blocks.extend(new_blocks)
+
+    if size > old_size and blocks:
+        zero_start = old_size
+        zero_end = min(size, ((old_size // volume.plaintext_block_size) + 1) * volume.plaintext_block_size)
+        if zero_end > zero_start:
+            write_file_range_to_blocks(volume, blocks, zero_start, b"\0" * (zero_end - zero_start))
+
+    entry["size"] = size
+    entry["updated_at"] = now
+    update_entry_blocks(entry, blocks)
+    save_fs_metadata(volume, metadata)
+    if flush:
+        volume.store.flush()
+    return entry
 
 
 def mediafs_file_exists(volume: EncryptedVolume, name: str) -> bool:
@@ -937,9 +1107,16 @@ def mediafs_file_exists(volume: EncryptedVolume, name: str) -> bool:
     return mediafs_name_exists(metadata, name)
 
 
-def rename_mediafs_file(volume: EncryptedVolume, old_name: str, new_name: str, replace: bool) -> dict:
+def rename_mediafs_file(
+    volume: EncryptedVolume,
+    old_name: str,
+    new_name: str,
+    replace: bool,
+    *,
+    flush: bool = True,
+) -> dict:
     old_name = validate_mediafs_name(old_name)
-    new_name = validate_mediafs_name(new_name)
+    new_name = normalize_created_mediafs_name(new_name)
     metadata = load_fs_metadata(volume)
     try:
         old_storage_name = resolve_mediafs_name(metadata, old_name)
@@ -957,15 +1134,21 @@ def rename_mediafs_file(volume: EncryptedVolume, old_name: str, new_name: str, r
     entry["updated_at"] = int(time.time())
     metadata["files"][new_name] = entry
     save_fs_metadata(volume, metadata)
-    volume.store.flush()
+    if flush:
+        volume.store.flush()
     return entry
 
 
 def slice_mediafs_file(volume: EncryptedVolume, name: str, offset: int, length: int) -> bytes:
     if offset < 0 or length < 0:
         raise ValueError("offset and length must not be negative")
-    data = read_mediafs_file_bytes(volume, name)
-    return data[offset : offset + length]
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        entry = metadata["files"][resolve_mediafs_name(metadata, name)]
+    except ValueError as exc:
+        raise ValueError(f"file not found: {name}") from exc
+    return read_file_range_from_blocks(volume, entry_blocks(entry), entry["size"], offset, length)
 
 
 def patch_mediafs_file(
@@ -974,18 +1157,31 @@ def patch_mediafs_file(
     patch: bytes,
     offset: int,
     write_to_end_of_file: bool = False,
+    *,
+    flush: bool = True,
 ) -> int:
     if offset < 0:
         raise ValueError("offset must not be negative")
-    current = read_mediafs_file_bytes(volume, name) if mediafs_file_exists(volume, name) else b""
+    name = validate_mediafs_name(name)
+    metadata = load_fs_metadata(volume)
+    try:
+        storage_name = resolve_mediafs_name(metadata, name)
+        entry = metadata["files"][storage_name]
+        current_size = entry["size"]
+    except ValueError:
+        storage_name = name
+        current_size = 0
+
     if write_to_end_of_file:
-        offset = len(current)
-    if offset > len(current):
-        current += b"\0" * (offset - len(current))
-    updated = current[:offset] + patch
-    if offset + len(patch) < len(current):
-        updated += current[offset + len(patch) :]
-    write_mediafs_file_bytes(volume, name, updated)
+        offset = current_size
+    new_size = max(current_size, offset + len(patch))
+    if new_size != current_size or storage_name not in metadata["files"]:
+        resize_mediafs_file(volume, storage_name, new_size, flush=False)
+        metadata = load_fs_metadata(volume)
+        storage_name = resolve_mediafs_name(metadata, storage_name)
+        entry = metadata["files"][storage_name]
+
+    write_file_range_to_blocks(volume, entry_blocks(entry), offset, patch)
     return len(patch)
 
 
@@ -1009,8 +1205,19 @@ def win_operation(fn):
 
 
 class MountedMediaContext:
-    def __init__(self, name: str | None):
+    def __init__(
+        self,
+        name: str | None,
+        size: int = 0,
+        blocks: list[int] | None = None,
+        created_at: int | None = None,
+    ):
         self.name = name
+        self.size = size
+        self.blocks = blocks or []
+        self.created_at = created_at or int(time.time())
+        self.updated_at = self.created_at
+        self.metadata_dirty = False
 
     @property
     def is_root(self) -> bool:
@@ -1088,6 +1295,8 @@ def create_media_file_system(
             self.read_only = False
             self._thread_lock = threading.Lock()
             self._default_sd = SecurityDescriptor.from_string(DEFAULT_SDDL)
+            self._metadata = load_fs_metadata(self.volume)
+            self._used_blocks = used_data_blocks(self._metadata)
             self._volume_info = {
                 "total_size": volume.superblock["usable_bytes"],
                 "free_size": self._free_size_unlocked(),
@@ -1095,13 +1304,82 @@ def create_media_file_system(
             }
 
         def _metadata_unlocked(self) -> dict:
-            return load_fs_metadata(self.volume)
+            return self._metadata
 
         def _free_size_unlocked(self) -> int:
-            metadata = load_fs_metadata(self.volume)
-            used = len(used_data_blocks(metadata))
             data_blocks = max(0, self.volume.superblock["block_count"] - FIRST_DATA_BLOCK_INDEX)
-            return max(0, data_blocks - used) * self.volume.plaintext_block_size
+            return max(0, data_blocks - len(self._used_blocks)) * self.volume.plaintext_block_size
+
+        def _allocate_blocks_unlocked(self, count: int) -> list[int]:
+            if count < 0:
+                raise ValueError("block count must not be negative")
+            blocks: list[int] = []
+            for block_index in range(
+                self.volume.superblock["first_data_block"],
+                self.volume.superblock["block_count"],
+            ):
+                if block_index in self._used_blocks:
+                    continue
+                self._used_blocks.add(block_index)
+                blocks.append(block_index)
+                if len(blocks) == count:
+                    return blocks
+            raise ValueError("not enough free blocks")
+
+        def _release_blocks_unlocked(self, blocks: list[int]) -> None:
+            for block_index in blocks:
+                self._used_blocks.discard(block_index)
+
+        def _context_from_name_unlocked(self, name: str) -> MountedMediaContext:
+            storage_name = resolve_mediafs_name(self._metadata, name)
+            entry = self._metadata["files"][storage_name]
+            return MountedMediaContext(
+                storage_name,
+                size=entry["size"],
+                blocks=entry_blocks(entry),
+                created_at=entry.get("created_at"),
+            )
+
+        def _save_context_unlocked(self, file_context: MountedMediaContext, flush: bool = False) -> None:
+            if file_context.is_root or not file_context.metadata_dirty:
+                if flush:
+                    self.volume.store.flush()
+                return
+            self._metadata["files"][file_context.name] = {
+                "size": file_context.size,
+                "extents": compress_block_extents(file_context.blocks),
+                "created_at": file_context.created_at,
+                "updated_at": file_context.updated_at,
+            }
+            save_fs_metadata(self.volume, self._metadata)
+            file_context.metadata_dirty = False
+            if flush:
+                self.volume.store.flush()
+
+        def _resize_context_unlocked(self, file_context: MountedMediaContext, size: int) -> None:
+            if size < 0:
+                raise ValueError("file size must not be negative")
+            old_block_count = len(file_context.blocks)
+            new_block_count = (
+                (size + self.volume.plaintext_block_size - 1)
+                // self.volume.plaintext_block_size
+            )
+            if new_block_count < old_block_count:
+                self._release_blocks_unlocked(file_context.blocks[new_block_count:])
+                file_context.blocks = file_context.blocks[:new_block_count]
+            elif new_block_count > old_block_count:
+                file_context.blocks.extend(
+                    self._allocate_blocks_unlocked(new_block_count - old_block_count)
+                )
+            file_context.size = size
+            file_context.updated_at = int(time.time())
+            file_context.metadata_dirty = True
+            self._metadata["files"][file_context.name] = {
+                "size": file_context.size,
+                "extents": compress_block_extents(file_context.blocks),
+                "created_at": file_context.created_at,
+                "updated_at": file_context.updated_at,
+            }
 
         def _file_info_unlocked(self, name: str | None) -> dict:
             now = filetime_now()
@@ -1117,10 +1395,9 @@ def create_media_file_system(
                     "index_number": 0,
                 }
 
-            metadata = self._metadata_unlocked()
             try:
-                storage_name = resolve_mediafs_name(metadata, name)
-                entry = metadata["files"][storage_name]
+                storage_name = resolve_mediafs_name(self._metadata, name)
+                entry = self._metadata["files"][storage_name]
             except ValueError as exc:
                 raise NTStatusObjectNameNotFound() from exc
             size = entry["size"]
@@ -1141,7 +1418,7 @@ def create_media_file_system(
             }
 
         def _ensure_file_unlocked(self, name: str) -> None:
-            if not mediafs_file_exists(self.volume, name):
+            if not mediafs_name_exists(self._metadata, name):
                 raise NTStatusObjectNameNotFound()
 
         @win_operation
@@ -1187,12 +1464,12 @@ def create_media_file_system(
             name = normalize_created_mediafs_name(name)
             if create_options & CREATE_FILE_CREATE_OPTIONS.FILE_DIRECTORY_FILE:
                 raise NTStatusAccessDenied()
-            if mediafs_file_exists(self.volume, name):
+            if mediafs_name_exists(self._metadata, name):
                 raise NTStatusObjectNameCollision()
-            # Windows may pass a large allocation hint here. The encrypted store
-            # allocates blocks lazily on actual size/write operations.
-            write_mediafs_file_bytes(self.volume, name, b"")
-            return MountedMediaContext(name)
+            context = MountedMediaContext(name)
+            context.metadata_dirty = True
+            self._save_context_unlocked(context, flush=False)
+            return context
 
         @win_operation
         def open(self, file_name, create_options, granted_access):
@@ -1201,12 +1478,14 @@ def create_media_file_system(
             except ValueError as exc:
                 raise NTStatusObjectNameNotFound() from exc
             if name is not None:
-                self._ensure_file_unlocked(name)
-            return MountedMediaContext(name)
+                return self._context_from_name_unlocked(name)
+            return MountedMediaContext(None)
 
         @win_operation
         def close(self, file_context):
-            pass
+            if not file_context.is_root:
+                self._save_context_unlocked(file_context, flush=False)
+                self.volume.store.flush()
 
         @win_operation
         def get_security(self, file_context):
@@ -1242,13 +1521,14 @@ def create_media_file_system(
                 raise NTStatusMediaWriteProtected()
             if file_context.is_root:
                 raise NTStatusAccessDenied()
-            resize_mediafs_file(self.volume, file_context.name, new_size)
+            if set_allocation_size:
+                return
+            self._resize_context_unlocked(file_context, new_size)
 
         @win_operation
         def can_delete(self, file_context, file_name):
             if file_context.is_root:
-                metadata = self._metadata_unlocked()
-                if metadata["files"]:
+                if self._metadata["files"]:
                     raise NTStatusDirectoryNotEmpty()
 
         @win_operation
@@ -1259,8 +1539,7 @@ def create_media_file_system(
                 {"file_name": ".", **self._file_info_unlocked(None)},
                 {"file_name": "..", **self._file_info_unlocked(None)},
             ]
-            metadata = self._metadata_unlocked()
-            for name in metadata["files"]:
+            for name in self._metadata["files"]:
                 entries.append({"file_name": name, **self._file_info_unlocked(name)})
             entries = sorted(entries, key=lambda item: item["file_name"])
             if marker is None:
@@ -1281,8 +1560,14 @@ def create_media_file_system(
         def read(self, file_context, offset, length):
             if file_context.is_root:
                 raise NTStatusAccessDenied()
-            data = slice_mediafs_file(self.volume, file_context.name, offset, length)
-            if not data and length and offset >= self._file_info_unlocked(file_context.name)["file_size"]:
+            data = read_file_range_from_blocks(
+                self.volume,
+                file_context.blocks,
+                file_context.size,
+                offset,
+                length,
+            )
+            if not data and length and offset >= file_context.size:
                 raise NTStatusEndOfFile()
             return data
 
@@ -1293,17 +1578,24 @@ def create_media_file_system(
             if file_context.is_root:
                 raise NTStatusAccessDenied()
             if constrained_io:
-                size = self._file_info_unlocked(file_context.name)["file_size"]
+                size = file_context.size
                 if offset >= size:
                     return 0
                 buffer = buffer[: max(0, min(len(buffer), size - offset))]
-            return patch_mediafs_file(
+            if write_to_end_of_file:
+                offset = file_context.size
+            end_offset = offset + len(buffer)
+            if end_offset > file_context.size:
+                self._resize_context_unlocked(file_context, end_offset)
+            write_file_range_to_blocks(
                 self.volume,
-                file_context.name,
-                bytes(buffer),
+                file_context.blocks,
                 offset,
-                write_to_end_of_file=write_to_end_of_file,
+                bytes(buffer),
             )
+            file_context.updated_at = int(time.time())
+            file_context.metadata_dirty = True
+            return len(buffer)
 
         @win_operation
         def cleanup(self, file_context, file_name, flags):
@@ -1314,7 +1606,14 @@ def create_media_file_system(
             fsp_cleanup_delete = 0x01
             if flags & fsp_cleanup_delete:
                 try:
-                    remove_mediafs_file(self.volume, file_context.name)
+                    storage_name = resolve_mediafs_name(self._metadata, file_context.name)
+                    entry = self._metadata["files"].pop(storage_name)
+                    self._release_blocks_unlocked(entry_blocks(entry))
+                    save_fs_metadata(self.volume, self._metadata)
+                    file_context.name = None
+                    file_context.blocks = []
+                    file_context.size = 0
+                    file_context.metadata_dirty = False
                 except ValueError:
                     raise NTStatusObjectNameNotFound()
 
@@ -1330,7 +1629,7 @@ def create_media_file_system(
                 raise NTStatusMediaWriteProtected()
             if file_context.is_root:
                 raise NTStatusAccessDenied()
-            write_mediafs_file_bytes(self.volume, file_context.name, b"\0" * allocation_size)
+            self._resize_context_unlocked(file_context, 0)
 
         @win_operation
         def rename(self, file_context, file_name, new_file_name, replace_if_exists):
@@ -1343,20 +1642,35 @@ def create_media_file_system(
                 new_name = windows_path_to_media_name(new_file_name)
                 if old_name is None or new_name is None:
                     raise ValueError("cannot rename root")
-                rename_mediafs_file(self.volume, old_name, new_name, replace_if_exists)
+                new_name = normalize_created_mediafs_name(new_name)
+                old_storage_name = resolve_mediafs_name(self._metadata, old_name)
+                try:
+                    existing_new_name = resolve_mediafs_name(self._metadata, new_name)
+                except ValueError:
+                    existing_new_name = None
+                if existing_new_name is not None and not replace_if_exists:
+                    raise ValueError(f"file already exists: {new_name}")
+                entry = self._metadata["files"].pop(old_storage_name)
+                if existing_new_name is not None:
+                    replaced = self._metadata["files"].pop(existing_new_name)
+                    self._release_blocks_unlocked(entry_blocks(replaced))
+                self._metadata["files"][new_name] = entry
+                save_fs_metadata(self.volume, self._metadata)
                 file_context.name = new_name
+                file_context.metadata_dirty = False
             except ValueError as exc:
                 raise NTStatusAccessDenied() from exc
 
         @win_operation
         def flush(self, file_context):
+            self._save_context_unlocked(file_context, flush=False)
             self.volume.store.flush()
 
     mount_path = Path(mountpoint)
     is_drive = mount_path.parent == mount_path
     reject_irp_prior_to_transact0 = not is_drive
     operations = MediaFileSystemOperations()
-    return FileSystem(
+    file_system = FileSystem(
         str(mount_path),
         operations,
         sector_size=512,
@@ -1374,6 +1688,8 @@ def create_media_file_system(
         debug=debug,
         reject_irp_prior_to_transact0=reject_irp_prior_to_transact0,
     )
+    setattr(file_system, "_mediafs_store", volume.store)
+    return file_system
 
 
 def read_flac_metadata(path: Path) -> tuple[list[FlacMetadataBlock], int]:
@@ -2285,6 +2601,11 @@ def with_unique_name(path: Path, used_paths: set[Path]) -> Path:
 
 def is_likely_generated_source(path: Path) -> bool:
     stem = path.stem.lower()
+    name = path.name.lower()
+    if name.endswith(".mediafs-replace-backup"):
+        return True
+    if ".proxy.tmp" in name or name.endswith(".tmp"):
+        return True
     return any(stem.endswith(suffix) for suffix in GENERATED_SOURCE_SUFFIXES)
 
 
@@ -2346,7 +2667,8 @@ def estimate_aggressive_video_proxy(media: MediaFile) -> CarrierStrategy:
         tools=("ffmpeg", "mkvmerge"),
         note=(
             "Opt-in quality-loss mode: re-encode a smaller proxy copy and use the "
-            "saved byte budget for legal carrier regions. Originals stay untouched."
+            "saved byte budget for legal carrier regions. Originals stay untouched "
+            "unless replace-originals output policy is explicitly selected."
         ),
     )
 
@@ -2518,6 +2840,7 @@ def build_preparation_plan(
             for strategy in candidate_strategies
             if not is_likely_generated_source(strategy.source_path)
             and strategy.source_path.resolve() not in prepared_source_paths
+            and strategy.source_path.exists()
         ]
         removed_count = before_count - len(candidate_strategies)
         if removed_count:
@@ -2564,7 +2887,8 @@ def build_preparation_plan(
     if mode == "aggressive":
         plan.warnings.append(
             "Aggressive preparation re-encodes lower-quality proxy copies only when run with "
-            "prepare-carriers --yes; originals stay untouched."
+            "prepare-carriers --yes; originals stay untouched unless --output-policy "
+            "replace-originals is explicitly selected."
         )
     return plan
 
@@ -2616,6 +2940,58 @@ def preflight_direct_carrier_creation(plan: PreparationPlan) -> None:
         raise ValueError(f"refusing to overwrite existing carrier file(s):\n{formatted}")
 
 
+def preflight_replace_originals(plan: PreparationPlan) -> None:
+    backup_conflicts = [
+        carrier.strategy.source_path.with_name(f"{carrier.strategy.source_path.name}.mediafs-replace-backup")
+        for carrier in carriers_that_replace_sources(plan)
+        if carrier.strategy.source_path.with_name(
+            f"{carrier.strategy.source_path.name}.mediafs-replace-backup"
+        ).exists()
+    ]
+    if backup_conflicts:
+        formatted = "\n".join(f"  - {format_path(path)}" for path in backup_conflicts)
+        raise ValueError(f"refusing to replace originals; temporary backup path exists:\n{formatted}")
+
+
+def carriers_that_replace_sources(plan: PreparationPlan) -> list[PlannedCarrier]:
+    return [
+        carrier
+        for carrier in plan.selected
+        if is_directly_buildable_planned_carrier(carrier)
+        and carrier.strategy.carrier_type == "mkv-void"
+        and carrier.strategy.source_path.suffix.lower() in VIDEO_EXTENSIONS
+        and carrier.strategy.source_path.resolve() != carrier.strategy.carrier_path.resolve()
+    ]
+
+
+def replace_original_sources_after_creation(plan: PreparationPlan) -> list[tuple[Path, Path]]:
+    replacements = carriers_that_replace_sources(plan)
+    replaced: list[tuple[Path, Path]] = []
+
+    for carrier in replacements:
+        source_path = carrier.strategy.source_path
+        carrier_path = carrier.strategy.carrier_path
+        if not carrier_path.exists():
+            raise FileNotFoundError(f"prepared replacement was not created: {carrier_path}")
+        if not source_path.exists():
+            continue
+
+        backup_path = source_path.with_name(f"{source_path.name}.mediafs-replace-backup")
+        if backup_path.exists():
+            raise FileExistsError(f"temporary replacement backup already exists: {backup_path}")
+
+        source_path.rename(backup_path)
+        try:
+            backup_path.unlink()
+        except OSError:
+            if not source_path.exists():
+                backup_path.rename(source_path)
+            raise
+        replaced.append((source_path, carrier_path))
+
+    return replaced
+
+
 def discover_existing_spans(
     folder: Path,
     recursive: bool,
@@ -2663,14 +3039,60 @@ def open_span_store(
     )
 
 
+def format_encrypted_mediafs(
+    folder: Path,
+    password: str,
+    label: str,
+    recursive: bool,
+    block_size: int,
+    *,
+    include_pcm: bool = True,
+    include_mp4_free: bool = True,
+    include_mp4_uuid: bool = True,
+    include_mkv_void: bool = True,
+) -> EncryptedVolume:
+    store = open_span_store(
+        folder,
+        recursive,
+        block_size,
+        include_pcm=include_pcm,
+        include_mp4_free=include_mp4_free,
+        include_mp4_uuid=include_mp4_uuid,
+        include_mkv_void=include_mkv_void,
+    )
+    encrypted_superblock = create_encrypted_superblock(store, label, password)
+    store.write_block(SUPERBLOCK_BLOCK_INDEX, encrypted_superblock)
+    volume = open_encrypted_volume(store, password)
+    format_minimal_filesystem(volume)
+    store.flush()
+    return volume
+
+
 def format_bytes(size: int) -> str:
     if size >= GIB:
-        return f"{size / GIB:.2f} GiB"
+        return f"{size / GIB:.2f} GB"
     if size >= MIB:
-        return f"{size / MIB:.2f} MiB"
+        return f"{size / MIB:.2f} MB"
     if size >= 1024:
-        return f"{size / 1024:.2f} KiB"
+        return f"{size / 1024:.2f} KB"
     return f"{size} B"
+
+
+def format_size_token(size: int) -> str:
+    if size >= GIB and size % GIB == 0:
+        return f"{size // GIB}GB"
+    if size >= MIB and size % MIB == 0:
+        return f"{size // MIB}MB"
+    return str(size)
+
+
+def normalize_mountpoint(mountpoint: str) -> str:
+    value = mountpoint.strip()
+    if len(value) == 1 and value.isalpha():
+        return f"{value.upper()}:"
+    if len(value) == 2 and value[1] == ":" and value[0].isalpha():
+        return f"{value[0].upper()}:"
+    return value
 
 
 def format_path(path: Path) -> str:
@@ -2822,6 +3244,8 @@ def prepare_carriers_command(args: argparse.Namespace) -> int:
             include_generated_sources=args.include_generated_sources,
         )
         preflight_direct_carrier_creation(plan)
+        if args.output_policy == "replace-originals":
+            preflight_replace_originals(plan)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -2842,6 +3266,25 @@ def prepare_carriers_command(args: argparse.Namespace) -> int:
                 f"{carrier.strategy.carrier_type}: {format_path(carrier.strategy.carrier_path)} "
                 f"({format_bytes(carrier.planned_bytes)})"
             )
+    if args.output_policy == "replace-originals":
+        replace_candidates = carriers_that_replace_sources(plan)
+        print()
+        print("Output policy: replace-originals")
+        print(
+            "  This deletes original video source files after their prepared MKV replacements "
+            "are created successfully."
+        )
+        print(f"  Original videos to remove: {len(replace_candidates)}")
+        for carrier in replace_candidates:
+            print(
+                "  - "
+                f"{format_path(carrier.strategy.source_path)} -> "
+                f"{format_path(carrier.strategy.carrier_path)}"
+            )
+    else:
+        print()
+        print("Output policy: copy")
+        print("  Source media files stay untouched; prepared carriers are created beside them.")
     if not args.yes:
         print()
         print("No files were created. Rerun with --yes to create directly buildable carriers.")
@@ -2853,6 +3296,11 @@ def prepare_carriers_command(args: argparse.Namespace) -> int:
             created_spans.extend(
                 create_direct_planned_carrier(carrier, ffmpeg_command=args.ffmpeg)
             )
+        replaced_sources = (
+            replace_original_sources_after_creation(plan)
+            if args.output_policy == "replace-originals"
+            else []
+        )
     except (OSError, ValueError, FileExistsError) as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -2866,6 +3314,11 @@ def prepare_carriers_command(args: argparse.Namespace) -> int:
             f"{format_path(span.file_path)}: offset={span.offset}, "
             f"length={format_bytes(span.length)}, type={span.carrier_type}"
         )
+    if replaced_sources:
+        print()
+        print("Removed original source videos:")
+        for source_path, carrier_path in replaced_sources:
+            print(f"  - {format_path(source_path)} (replacement: {format_path(carrier_path)})")
     return 0
 
 
@@ -3017,8 +3470,10 @@ def crypto_format_command(args: argparse.Namespace) -> int:
         )
 
     try:
-        store = open_span_store(
+        volume = format_encrypted_mediafs(
             folder,
+            prompt_password(confirm=True),
+            args.label,
             args.recursive,
             args.block_size,
             include_pcm=args.include_pcm,
@@ -3026,21 +3481,15 @@ def crypto_format_command(args: argparse.Namespace) -> int:
             include_mp4_uuid=args.include_mp4_uuid,
             include_mkv_void=args.include_mkv_void,
         )
-        password = prompt_password(confirm=True)
-        encrypted_superblock = create_encrypted_superblock(store, args.label, password)
-        store.write_block(SUPERBLOCK_BLOCK_INDEX, encrypted_superblock)
-        volume = open_encrypted_volume(store, password)
-        format_minimal_filesystem(volume)
-        store.flush()
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
     print("Formatted encrypted MediaFS metadata")
     print(f"Folder: {format_path(folder)}")
     print(f"Label: {args.label}")
-    print(f"Block size: {format_bytes(store.block_size)}")
-    print(f"Usable bytes: {format_bytes(store.usable_size)}")
-    print(f"Logical blocks: {store.block_count}")
+    print(f"Block size: {format_bytes(volume.store.block_size)}")
+    print(f"Usable bytes: {format_bytes(volume.store.usable_size)}")
+    print(f"Logical blocks: {volume.store.block_count}")
     print("Superblock: logical block 0")
     print("Filesystem metadata: logical block 1")
     print(f"First data block: {FIRST_DATA_BLOCK_INDEX}")
@@ -3121,7 +3570,7 @@ def fs_ls_command(args: argparse.Namespace) -> int:
         entry = files[name]
         print(
             f"  {name}  size={format_bytes(entry['size'])}  "
-            f"blocks={len(entry['blocks'])}"
+            f"blocks={entry_block_count(entry)}"
         )
     return 0
 
@@ -3179,8 +3628,9 @@ def mount_command(args: argparse.Namespace) -> int:
 
     try:
         password = prompt_password(confirm=False)
+        mountpoint = normalize_mountpoint(args.mountpoint)
         fs = create_media_file_system(
-            args.mountpoint,
+            mountpoint,
             folder,
             password,
             label=args.label,
@@ -3203,7 +3653,7 @@ def mount_command(args: argparse.Namespace) -> int:
     try:
         print(f"Starting MediaFS from {folder}")
         fs.start()
-        print(f"Mounted at {args.mountpoint}. Press Enter or Ctrl+C to stop.")
+        print(f"Mounted at {mountpoint}. Press Enter or Ctrl+C to stop.")
         try:
             input()
         except (EOFError, KeyboardInterrupt):
@@ -3211,7 +3661,1205 @@ def mount_command(args: argparse.Namespace) -> int:
     finally:
         print("Stopping MediaFS")
         fs.stop()
+        store = getattr(fs, "_mediafs_store", None)
+        if store is not None:
+            store.close()
         print("MediaFS stopped")
+    return 0
+
+
+def rich_wizard_command(args: argparse.Namespace) -> int:
+    try:
+        rich_console = importlib.import_module("rich.console")
+        rich_markup = importlib.import_module("rich.markup")
+        rich_panel = importlib.import_module("rich.panel")
+        rich_prompt = importlib.import_module("rich.prompt")
+        rich_table = importlib.import_module("rich.table")
+    except ImportError as exc:
+        raise SystemExit("Rich is required for the wizard. Install it with: pip install rich") from exc
+
+    Console = getattr(rich_console, "Console")
+    escape_markup = getattr(rich_markup, "escape")
+    Panel = getattr(rich_panel, "Panel")
+    Confirm = getattr(rich_prompt, "Confirm")
+    Prompt = getattr(rich_prompt, "Prompt")
+    Table = getattr(rich_table, "Table")
+
+    console = Console()
+
+    def show_panel(title: str, body: str) -> None:
+        console.print()
+        console.print(Panel(body, title=title, expand=False))
+
+    def rich_path(path: Path) -> str:
+        return escape_markup(format_path(path))
+
+    def command_path(path: Path) -> str:
+        return f'"{format_path(path)}"'
+
+    def print_command(command: str) -> None:
+        console.print("COPY: " + escape_markup(command))
+
+    def mount_volume_interactively(folder: Path, recursive: bool) -> None:
+        mountpoint = normalize_mountpoint(Prompt.ask("Mount point", default="X:"))
+        mount_password = getpass.getpass("Password: ")
+        print_command(
+            f"python .\\mediafs.py mount {command_path(folder)} {mountpoint}"
+            f"{' --recursive' if recursive else ''} "
+            "--include-mkv-void --include-pcm --include-mp4-free --include-mp4-uuid"
+        )
+        with console.status("Mounting through WinFsp..."):
+            fs = create_media_file_system(
+                mountpoint,
+                folder,
+                mount_password,
+                recursive=recursive,
+                block_size=DEFAULT_BLOCK_SIZE,
+                include_pcm=True,
+                include_mp4_free=True,
+                include_mp4_uuid=True,
+                include_mkv_void=True,
+                verbose=False,
+            )
+            fs.start()
+        console.print(f"[green]Mounted at {mountpoint}.[/green] Press Enter to unmount.")
+        try:
+            input()
+        finally:
+            fs.stop()
+            store = getattr(fs, "_mediafs_store", None)
+            if store is not None:
+                store.close()
+            console.print("Unmounted.")
+
+    def show_reports(conservative: PrepareReport, aggressive: PrepareReport) -> None:
+        table = Table(title="Maximum Size Estimate")
+        table.add_column("Mode")
+        table.add_column("Recommended")
+        table.add_column("Technical Max")
+        table.add_row(
+            "Conservative",
+            format_bytes(conservative.recommended_total),
+            format_bytes(conservative.technical_total),
+        )
+        table.add_row(
+            "Aggressive 480p",
+            format_bytes(aggressive.recommended_total),
+            format_bytes(aggressive.technical_total),
+        )
+        console.print(table)
+
+    def show_plan(plan: PreparationPlan) -> None:
+        table = Table(title="Preparation Plan")
+        table.add_column("#", justify="right")
+        table.add_column("Type")
+        table.add_column("Size")
+        table.add_column("Output")
+        for index, carrier in enumerate(plan.selected, start=1):
+            table.add_row(
+                str(index),
+                carrier.strategy.carrier_type,
+                format_bytes(carrier.planned_bytes),
+                rich_path(carrier.strategy.carrier_path),
+            )
+        console.print(table)
+        console.print(f"Requested: {format_bytes(plan.requested_bytes)}")
+        console.print(f"Planned:   {format_bytes(plan.planned_total)}")
+        console.print(f"Gap:       {format_bytes(plan.gap)}")
+        if plan.required_tools:
+            console.print(f"Tools:     {', '.join(plan.required_tools)}")
+        for warning in plan.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+    show_panel(
+        "MediaFS Setup Wizard",
+        "This is a step-by-step text wizard.\n\n"
+        "It will scan a clean media folder, show maximum possible sizes, ask what size "
+        "you want, create prepared carrier files, optionally format the encrypted volume, "
+        "and optionally mount it.\n\n"
+        "Default output policy is safe copies. Replacing originals is optional, destructive, "
+        "and requires an explicit confirmation.",
+    )
+
+    default_folder = Path.cwd() / "videos"
+    folder_text = Prompt.ask(
+        "Media folder",
+        default=str(default_folder if default_folder.is_dir() else Path.cwd()),
+    )
+    folder = Path(folder_text).expanduser().resolve()
+    if not folder.exists() or not folder.is_dir():
+        raise SystemExit(f"Folder does not exist or is not a directory: {folder}")
+
+    recursive = Confirm.ask("Scan subfolders too?", default=True)
+    workflow = Prompt.ask(
+        "What do you want to do? 1 prepare/setup, 2 mount existing prepared folder",
+        choices=["1", "2"],
+        default="1",
+    )
+    if workflow == "2":
+        mount_volume_interactively(folder, recursive)
+        return 0
+
+    print_command(
+        f"python .\\mediafs.py prepare {command_path(folder)}"
+        + (" --recursive" if recursive else "")
+    )
+
+    with console.status("Scanning folder and calculating maximum sizes..."):
+        conservative_report = build_prepare_report(folder, "conservative", recursive)
+        aggressive_report = build_prepare_report(folder, "aggressive", recursive)
+
+    show_reports(conservative_report, aggressive_report)
+    for warning in conservative_report.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warning}")
+
+    mode_choice = Prompt.ask(
+        "Choose mode: 1 conservative recommended, 2 conservative max, 3 aggressive recommended, 4 aggressive max",
+        choices=["1", "2", "3", "4"],
+        default="1",
+    )
+    mode, capacity_basis = {
+        "1": ("conservative", "recommended"),
+        "2": ("conservative", "technical"),
+        "3": ("aggressive", "recommended"),
+        "4": ("aggressive", "technical"),
+    }[mode_choice]
+    selected_report = aggressive_report if mode == "aggressive" else conservative_report
+    selected_max = (
+        selected_report.technical_total
+        if capacity_basis == "technical"
+        else selected_report.recommended_total
+    )
+
+    size_text = Prompt.ask(
+        f"Virtual disk size, maximum shown is {format_bytes(selected_max)}",
+        default=format_size_token(selected_max),
+    )
+    try:
+        requested_size = parse_size(size_text)
+    except argparse.ArgumentTypeError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    print_command(
+        f"python .\\mediafs.py prepare-plan {command_path(folder)} "
+        f"--size {size_text} --mode {mode} --capacity-basis {capacity_basis}"
+        f"{' --recursive' if recursive else ''}"
+    )
+    with console.status("Building preparation plan..."):
+        plan = build_preparation_plan(
+            folder=folder,
+            mode=mode,
+            recursive=recursive,
+            requested_bytes=requested_size,
+            capacity_basis=capacity_basis,
+            block_size=DEFAULT_BLOCK_SIZE,
+        )
+    show_plan(plan)
+
+    output_policy = Prompt.ask(
+        "Output policy",
+        choices=["copy", "replace"],
+        default="copy",
+    )
+    if output_policy == "replace":
+        replace_candidates = carriers_that_replace_sources(plan)
+        console.print(
+            "[yellow]Replace mode is destructive.[/yellow] "
+            "It creates the prepared MKV replacement first, then removes the original video file. "
+            "Audio extraction carriers do not replace video sources."
+        )
+        console.print(f"Original video files that would be removed: {len(replace_candidates)}")
+        for carrier in replace_candidates:
+            console.print(
+                f"  {rich_path(carrier.strategy.source_path)} -> "
+                f"{rich_path(carrier.strategy.carrier_path)}"
+            )
+        if not replace_candidates:
+            console.print("[yellow]No replaceable video carriers are in this plan; using copy mode.[/yellow]")
+            output_policy = "copy"
+        else:
+            confirmation = Prompt.ask("Type REPLACE to allow removing those originals", default="")
+            if confirmation != "REPLACE":
+                console.print("Using safe copy mode.")
+                output_policy = "copy"
+    if output_policy == "copy":
+        console.print("Output policy: safe prepared copies")
+    else:
+        console.print(
+            "Output policy: replace original videos after prepared replacements are created"
+        )
+
+    if Confirm.ask("Create prepared carriers now?", default=False):
+        policy_arg = "replace-originals" if output_policy == "replace" else "copy"
+        print_command(
+            f"python .\\mediafs.py prepare-carriers {command_path(folder)} "
+            f"--size {size_text} --mode {mode} --capacity-basis {capacity_basis}"
+            f"{' --recursive' if recursive else ''} --output-policy {policy_arg} --yes"
+        )
+        with console.status("Creating carrier files. This may take a long time for video..."):
+            preflight_direct_carrier_creation(plan)
+            if output_policy == "replace":
+                preflight_replace_originals(plan)
+            created_spans: list[Span] = []
+            for carrier in plan.selected:
+                if is_directly_buildable_planned_carrier(carrier):
+                    created_spans.extend(create_direct_planned_carrier(carrier))
+            replaced_sources = (
+                replace_original_sources_after_creation(plan)
+                if output_policy == "replace"
+                else []
+            )
+        console.print(f"[green]Done.[/green] Created {len(created_spans)} writable span(s).")
+        for span in created_spans:
+            console.print(
+                f"  {rich_path(span.file_path)} - {format_bytes(span.length)} at offset {span.offset}"
+            )
+        if replaced_sources:
+            console.print("Removed original source videos:")
+            for source_path, carrier_path in replaced_sources:
+                console.print(
+                    f"  {rich_path(source_path)} (replacement: {rich_path(carrier_path)})"
+                )
+
+    formatted_now = False
+    if Confirm.ask("Format encrypted MediaFS metadata now?", default=False):
+        label = Prompt.ask("Volume label", default=DEFAULT_VOLUME_LABEL)
+        password = getpass.getpass("Password: ")
+        confirm_password = getpass.getpass("Confirm password: ")
+        if not password:
+            raise SystemExit("Password must not be empty")
+        if not hmac.compare_digest(password, confirm_password):
+            raise SystemExit("Passwords do not match")
+        with console.status("Formatting encrypted volume metadata..."):
+            volume = format_encrypted_mediafs(
+                folder,
+                password,
+                label,
+                recursive,
+                DEFAULT_BLOCK_SIZE,
+            )
+        console.print(f"[green]Formatted.[/green] Usable size: {format_bytes(volume.store.usable_size)}")
+        formatted_now = True
+
+    mount_question = (
+        "Mount now?"
+        if formatted_now
+        else "Mount existing encrypted MediaFS metadata from this folder now?"
+    )
+    if Confirm.ask(mount_question, default=False):
+        mount_volume_interactively(folder, recursive)
+
+    return 0
+
+
+def legacy_textual_tui_command(args: argparse.Namespace) -> int:
+    try:
+        textual_app = importlib.import_module("textual.app")
+        textual_containers = importlib.import_module("textual.containers")
+        textual_screen = importlib.import_module("textual.screen")
+        textual_widgets = importlib.import_module("textual.widgets")
+    except ImportError as exc:
+        raise SystemExit(
+            "Textual is required for the TUI. Install it with: pip install textual"
+        ) from exc
+
+    App = getattr(textual_app, "App")
+    Container = getattr(textual_containers, "Container")
+    Horizontal = getattr(textual_containers, "Horizontal")
+    Vertical = getattr(textual_containers, "Vertical")
+    VerticalScroll = getattr(textual_containers, "VerticalScroll")
+    Screen = getattr(textual_screen, "Screen")
+    Button = getattr(textual_widgets, "Button")
+    Checkbox = getattr(textual_widgets, "Checkbox")
+    Footer = getattr(textual_widgets, "Footer")
+    Header = getattr(textual_widgets, "Header")
+    Input = getattr(textual_widgets, "Input")
+    RichLog = getattr(textual_widgets, "RichLog")
+    Select = getattr(textual_widgets, "Select")
+    Static = getattr(textual_widgets, "Static")
+
+    class WizardScreen(Screen):
+        def clean_log(self) -> None:
+            self.query_one("#log", RichLog).clear()
+
+        def write_log(self, message: str) -> None:
+            self.query_one("#log", RichLog).write(message)
+
+        def set_status(self, message: str) -> None:
+            self.query_one("#status", Static).update(f"Status: {message}")
+
+        def command_log(self, command: str) -> None:
+            self.write_log(f"COPY: {command}")
+
+        def run_background(self, label: str, target, on_success) -> None:
+            self.set_status(f"WORKING - {label}. This may take a while for large media.")
+            self.write_log(f"WORKING: {label}")
+
+            def worker() -> None:
+                try:
+                    result = target()
+                except Exception as exc:
+                    self.app.call_from_thread(self._background_failed, label, exc)
+                else:
+                    self.app.call_from_thread(self._background_succeeded, label, on_success, result)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _background_failed(self, label: str, exc: Exception) -> None:
+            self.set_status(f"ERROR - {label} failed")
+            self.write_log(f"ERROR: {exc}")
+
+        def _background_succeeded(self, label: str, on_success, result) -> None:
+            self.set_status(f"DONE - {label} complete")
+            on_success(result)
+
+    class FolderScreen(WizardScreen):
+        def compose(self):
+            default_folder = Path.cwd() / "videos"
+            default_folder_text = str(default_folder if default_folder.is_dir() else Path.cwd())
+            yield Header()
+            yield Container(
+                Static("Step 1: Source Folder", classes="title"),
+                Static("Choose the folder containing clean source media files."),
+                Static("Tip: use a fresh test folder. Repeated runs in the same folder create numbered carrier names."),
+                Static("Media folder path"),
+                Input(value=default_folder_text, placeholder="D:\\media-folder", id="folder"),
+                Checkbox("Scan recursively", value=True, id="recursive"),
+                Horizontal(
+                    Button("Scan", id="scan", variant="primary"),
+                    Button("Next", id="next"),
+                    classes="buttons",
+                ),
+                Static("Status: idle", id="status"),
+                RichLog(id="log", wrap=True),
+                classes="screen",
+            )
+            yield Footer()
+
+        def on_mount(self) -> None:
+            if self.app.folder is not None:
+                self.query_one("#folder", Input).value = str(self.app.folder)
+            self.query_one("#recursive", Checkbox).value = self.app.recursive
+            self.write_log("This screen only scans and estimates. It does not create files.")
+            self.write_log("Clean-folder warning: avoid generated * archive*.mkv, * 480p.mkv, and * soundtrack.flac files.")
+
+        def on_button_pressed(self, event) -> None:
+            if event.button.id == "scan":
+                self.scan_folder()
+            elif event.button.id == "next":
+                if self.app.folder is None:
+                    self.scan_folder(push_next=True)
+                else:
+                    self.app.push_screen(PlanScreen())
+
+        def scan_folder(self, push_next: bool = False) -> None:
+            folder_text = self.query_one("#folder", Input).value.strip()
+            recursive = bool(self.query_one("#recursive", Checkbox).value)
+            folder = Path(folder_text).expanduser().resolve()
+            self.clean_log()
+            if not folder.exists() or not folder.is_dir():
+                self.set_status("Folder is invalid")
+                self.write_log(f"ERROR: Folder does not exist or is not a directory: {folder}")
+                return
+            self.command_log(
+                f"python .\\mediafs.py prepare {format_path(folder)}"
+                f"{' --recursive' if recursive else ''}"
+            )
+
+            def target():
+                return build_prepare_report(folder, "conservative", recursive)
+
+            def success(report: PrepareReport) -> None:
+                self.app.folder = folder
+                self.app.recursive = recursive
+                self.app.report = report
+                self.write_log(f"Recognized media files: {len(report.files)}")
+                self.write_log(f"Carrier strategies: {len(report.strategies)}")
+                self.write_log(f"Recommended max: {format_bytes(report.recommended_total)}")
+                self.write_log(f"Technical max: {format_bytes(report.technical_total)}")
+                for warning in report.warnings:
+                    self.write_log(f"Warning: {warning}")
+                if push_next:
+                    self.app.push_screen(PlanScreen())
+
+            self.run_background("Scanning folder", target, success)
+
+    class PlanScreen(WizardScreen):
+        def compose(self):
+            yield Header()
+            yield Container(
+                Static("Step 2: Plan Capacity", classes="title"),
+                Static("Pick the visible disk size you want. Use normal units like 512MB or 4GB."),
+                Static("Target disk size"),
+                Input(value="512MB", placeholder="512MB", id="size"),
+                Static("Preparation mode"),
+                Select(
+                    [
+                        ("Conservative: preserve quality, remux/copy media", "conservative"),
+                        ("Aggressive: create lower-quality 480p proxy copies", "aggressive"),
+                    ],
+                    value="conservative",
+                    id="mode",
+                ),
+                Static("Capacity estimate"),
+                Select(
+                    [
+                        ("Recommended: less suspicious", "recommended"),
+                        ("Technical maximum: more obvious", "technical"),
+                    ],
+                    value="recommended",
+                    id="capacity",
+                ),
+                Horizontal(
+                    Button("Back", id="back"),
+                    Button("Build Plan", id="plan", variant="primary"),
+                    Button("Next", id="next"),
+                    classes="buttons",
+                ),
+                Static("Status: idle", id="status"),
+                RichLog(id="log", wrap=True),
+                classes="screen",
+            )
+            yield Footer()
+
+        def on_mount(self) -> None:
+            if self.app.plan is not None:
+                self.render_plan(self.app.plan)
+            else:
+                self.write_log("Enter a target disk size, then build a plan.")
+
+        def on_button_pressed(self, event) -> None:
+            if event.button.id == "back":
+                self.app.pop_screen()
+            elif event.button.id == "plan":
+                self.build_plan()
+            elif event.button.id == "next":
+                if self.app.plan is None:
+                    self.build_plan(push_next=True)
+                else:
+                    self.app.push_screen(PrepareScreen())
+
+        def build_plan(self, push_next: bool = False) -> None:
+            if self.app.folder is None:
+                self.write_log("ERROR: Select a folder first.")
+                return
+            try:
+                size_text = self.query_one("#size", Input).value.strip()
+                requested_size = parse_size(size_text)
+            except argparse.ArgumentTypeError as exc:
+                self.write_log(f"ERROR: {exc}")
+                return
+            mode = str(self.query_one("#mode", Select).value or "conservative")
+            capacity_basis = str(self.query_one("#capacity", Select).value or "recommended")
+            self.clean_log()
+            self.command_log(
+                f"python .\\mediafs.py prepare-plan {format_path(self.app.folder)} "
+                f"--size {size_text} --mode {mode} --capacity-basis {capacity_basis}"
+                f"{' --recursive' if self.app.recursive else ''}"
+            )
+
+            def target():
+                return build_preparation_plan(
+                    folder=self.app.folder,
+                    mode=mode,
+                    recursive=self.app.recursive,
+                    requested_bytes=requested_size,
+                    capacity_basis=capacity_basis,
+                    block_size=DEFAULT_BLOCK_SIZE,
+                    include_generated_sources=False,
+                )
+
+            def success(plan: PreparationPlan) -> None:
+                self.app.plan = plan
+                self.render_plan(plan)
+                if push_next:
+                    self.app.push_screen(PrepareScreen())
+
+            self.run_background("Building plan", target, success)
+
+        def render_plan(self, plan: PreparationPlan) -> None:
+            self.write_log(f"Requested: {format_bytes(plan.requested_bytes)}")
+            self.write_log(f"Planned writable: {format_bytes(plan.planned_total)}")
+            self.write_log(f"Gap: {format_bytes(plan.gap)}")
+            if plan.required_tools:
+                self.write_log(f"Tools: {', '.join(plan.required_tools)}")
+            for warning in plan.warnings:
+                self.write_log(f"Warning: {warning}")
+            for index, carrier in enumerate(plan.selected, start=1):
+                strategy = carrier.strategy
+                self.write_log(
+                    f"[{index}] {strategy.carrier_type} {format_bytes(carrier.planned_bytes)} -> "
+                    f"{format_path(strategy.carrier_path)}"
+                )
+
+    class PrepareScreen(WizardScreen):
+        def compose(self):
+            yield Header()
+            yield Container(
+                Static("Step 3: Create Carriers", classes="title"),
+                Static("This creates new prepared media files. Originals are not modified."),
+                Static("If you are testing repeatedly, delete old generated carriers first."),
+                Horizontal(
+                    Button("Back", id="back"),
+                    Button("Create Carriers", id="create", variant="error"),
+                    Button("Next", id="next"),
+                    classes="buttons",
+                ),
+                Static("Status: idle", id="status"),
+                RichLog(id="log", wrap=True),
+                classes="screen",
+            )
+            yield Footer()
+
+        def on_mount(self) -> None:
+            plan = self.app.plan
+            if plan is None:
+                self.write_log("No plan yet.")
+                return
+            self.clean_log()
+            self.write_log("Clean-folder warning: delete old generated carriers before repeating tests.")
+            self.command_log(
+                f"python .\\mediafs.py prepare-carriers {format_path(plan.folder)} "
+                f"--size {format_bytes(plan.requested_bytes).replace(' ', '')} "
+                f"--mode {plan.mode} --capacity-basis {plan.capacity_basis}"
+                f"{' --recursive' if plan.recursive else ''} --yes"
+            )
+            buildable = [carrier for carrier in plan.selected if is_directly_buildable_planned_carrier(carrier)]
+            unsupported = [
+                carrier for carrier in plan.selected if not is_directly_buildable_planned_carrier(carrier)
+            ]
+            self.write_log(f"Buildable now: {len(buildable)}")
+            if unsupported:
+                self.write_log(f"Not implemented yet: {len(unsupported)}")
+            for carrier in plan.selected:
+                self.write_log(f"Will create: {format_path(carrier.strategy.carrier_path)}")
+
+        def on_button_pressed(self, event) -> None:
+            if event.button.id == "back":
+                self.app.pop_screen()
+            elif event.button.id == "create":
+                self.create_carriers()
+            elif event.button.id == "next":
+                self.app.push_screen(FormatScreen())
+
+        def create_carriers(self) -> None:
+            plan = self.app.plan
+            if plan is None:
+                self.write_log("ERROR: Build a plan first.")
+                return
+
+            def target():
+                preflight_direct_carrier_creation(plan)
+                created_spans: list[Span] = []
+                for carrier in plan.selected:
+                    if is_directly_buildable_planned_carrier(carrier):
+                        created_spans.extend(create_direct_planned_carrier(carrier))
+                return created_spans
+
+            def success(created_spans: list[Span]) -> None:
+                self.app.created_spans = created_spans
+                if not created_spans:
+                    self.write_log("No carriers were created.")
+                else:
+                    self.write_log("DONE: Carrier creation finished.")
+                for span in created_spans:
+                    self.write_log(
+                        f"Created: {format_path(span.file_path)} "
+                        f"{format_bytes(span.length)} at offset {span.offset}"
+                    )
+
+            self.run_background("Creating carriers", target, success)
+
+    class FormatScreen(WizardScreen):
+        def compose(self):
+            yield Header()
+            yield Container(
+                Static("Step 4: Format Encrypted Volume", classes="title"),
+                Static("This writes encrypted MediaFS metadata into the prepared carrier spans."),
+                Static("Volume label"),
+                Input(value=DEFAULT_VOLUME_LABEL, placeholder="Volume label", id="label"),
+                Static("Password"),
+                Input(placeholder="Password", password=True, id="password"),
+                Static("Confirm password"),
+                Input(placeholder="Confirm password", password=True, id="confirm"),
+                Horizontal(
+                    Button("Back", id="back"),
+                    Button("Format", id="format", variant="error"),
+                    Button("Next", id="next"),
+                    classes="buttons",
+                ),
+                Static("Status: idle", id="status"),
+                RichLog(id="log", wrap=True),
+                classes="screen",
+            )
+            yield Footer()
+
+        def on_mount(self) -> None:
+            self.write_log("Formatting writes encrypted metadata into the first logical block.")
+            self.write_log("Carrier discovery uses parsed media spans; no manifest files are used.")
+
+        def on_button_pressed(self, event) -> None:
+            if event.button.id == "back":
+                self.app.pop_screen()
+            elif event.button.id == "format":
+                self.format_volume()
+            elif event.button.id == "next":
+                self.app.push_screen(MountScreen())
+
+        def format_volume(self) -> None:
+            if self.app.folder is None:
+                self.write_log("ERROR: Select a folder first.")
+                return
+            password = self.query_one("#password", Input).value
+            confirm = self.query_one("#confirm", Input).value
+            label = self.query_one("#label", Input).value.strip() or DEFAULT_VOLUME_LABEL
+            self.clean_log()
+            if not password:
+                self.write_log("ERROR: Password must not be empty.")
+                return
+            if not hmac.compare_digest(password, confirm):
+                self.write_log("ERROR: Passwords do not match.")
+                return
+
+            def target():
+                return format_encrypted_mediafs(
+                    self.app.folder,
+                    password,
+                    label,
+                    self.app.recursive,
+                    DEFAULT_BLOCK_SIZE,
+                )
+
+            def success(volume: EncryptedVolume) -> None:
+                self.app.formatted = True
+                self.write_log("DONE: Formatting finished.")
+                self.write_log(f"Formatted label: {label}")
+                self.write_log(f"Usable bytes: {format_bytes(volume.store.usable_size)}")
+                self.write_log(f"Logical blocks: {volume.store.block_count}")
+
+            self.run_background("Formatting volume", target, success)
+
+    class MountScreen(WizardScreen):
+        def compose(self):
+            yield Header()
+            yield Container(
+                Static("Step 5: Mount", classes="title"),
+                Static("Choose an unused Windows drive letter or mount point."),
+                Static("Mount point"),
+                Input(value="X:", placeholder="X:", id="mountpoint"),
+                Static("Password"),
+                Input(placeholder="Password", password=True, id="password"),
+                Horizontal(
+                    Button("Back", id="back"),
+                    Button("Mount", id="mount", variant="primary"),
+                    Button("Unmount", id="unmount"),
+                    Button("Quit", id="quit"),
+                    classes="buttons",
+                ),
+                Static("Status: idle", id="status"),
+                RichLog(id="log", wrap=True),
+                classes="screen",
+            )
+            yield Footer()
+
+        def on_mount(self) -> None:
+            self.write_log("Mount requires WinFsp and winfspy in this Python environment.")
+
+        def on_button_pressed(self, event) -> None:
+            if event.button.id == "back":
+                self.app.pop_screen()
+            elif event.button.id == "mount":
+                self.mount_volume()
+            elif event.button.id == "unmount":
+                self.unmount_volume()
+            elif event.button.id == "quit":
+                self.unmount_volume()
+                self.app.exit()
+
+        def mount_volume(self) -> None:
+            if self.app.folder is None:
+                self.write_log("ERROR: Select a folder first.")
+                return
+            mountpoint = self.query_one("#mountpoint", Input).value.strip()
+            password = self.query_one("#password", Input).value
+            self.clean_log()
+            if not mountpoint:
+                self.write_log("ERROR: Mount point is required, e.g. X:")
+                return
+            if not password:
+                self.write_log("ERROR: Password is required.")
+                return
+            self.command_log(
+                f"python .\\mediafs.py mount {format_path(self.app.folder)} {mountpoint}"
+                f"{' --recursive' if self.app.recursive else ''} --include-mkv-void --include-pcm --include-mp4-free --include-mp4-uuid"
+            )
+
+            def target():
+                fs = create_media_file_system(
+                    mountpoint,
+                    self.app.folder,
+                    password,
+                    recursive=self.app.recursive,
+                    block_size=DEFAULT_BLOCK_SIZE,
+                    include_pcm=True,
+                    include_mp4_free=True,
+                    include_mp4_uuid=True,
+                    include_mkv_void=True,
+                    verbose=False,
+                )
+                fs.start()
+                return fs
+
+            def success(fs) -> None:
+                self.app.mounted_fs = fs
+                self.write_log("DONE: Mount is active.")
+                self.write_log(f"Mounted at {mountpoint}. Use Unmount before quitting.")
+
+            self.run_background("Mounting volume", target, success)
+
+        def unmount_volume(self) -> None:
+            fs = self.app.mounted_fs
+            if fs is None:
+                self.write_log("No mounted filesystem to stop.")
+                return
+            try:
+                fs.stop()
+            except Exception as exc:
+                self.write_log(f"ERROR: Failed to stop filesystem: {exc}")
+                return
+            self.app.mounted_fs = None
+            self.write_log("Unmounted.")
+
+    def tui_size_token(size: int) -> str:
+        if size >= GIB and size % GIB == 0:
+            return f"{size // GIB}GB"
+        if size >= MIB and size % MIB == 0:
+            return f"{size // MIB}MB"
+        return str(size)
+
+    class GuidedWizardScreen(WizardScreen):
+        def compose(self):
+            default_folder = Path.cwd() / "videos"
+            default_folder_text = str(default_folder if default_folder.is_dir() else Path.cwd())
+            yield Header()
+            yield Container(
+                Static("MediaFS Setup Wizard", classes="title"),
+                Static("", id="guide"),
+                Input(value=default_folder_text, id="answer"),
+                Horizontal(
+                    Button("Back", id="back"),
+                    Button("Continue", id="continue", variant="primary"),
+                    Button("Quit", id="quit"),
+                    classes="buttons",
+                ),
+                Static("Status: idle", id="status"),
+                RichLog(id="log", wrap=True),
+                classes="screen",
+            )
+            yield Footer()
+
+        def on_mount(self) -> None:
+            self.step = "folder"
+            self.history: list[str] = []
+            self.selected_mode = "conservative"
+            self.selected_basis = "recommended"
+            self.selected_size = 0
+            self.label = DEFAULT_VOLUME_LABEL
+            self.password = ""
+            self.mountpoint = "X:"
+            self.render_step()
+
+        def answer_input(self) -> str:
+            return self.query_one("#answer", Input).value.strip()
+
+        def set_answer(self, value: str, password: bool = False) -> None:
+            input_widget = self.query_one("#answer", Input)
+            input_widget.value = value
+            input_widget.password = password
+
+        def guide(self, text: str) -> None:
+            self.query_one("#guide", Static).update(text)
+
+        def transition(self, step: str) -> None:
+            self.history.append(self.step)
+            self.step = step
+            self.render_step()
+
+        def on_button_pressed(self, event) -> None:
+            if event.button.id == "quit":
+                self.app.exit()
+            elif event.button.id == "back":
+                self.go_back()
+            elif event.button.id == "continue":
+                self.continue_step()
+
+        def go_back(self) -> None:
+            if not self.history:
+                self.write_log("Already at the first step.")
+                return
+            self.step = self.history.pop()
+            self.render_step()
+
+        def render_step(self) -> None:
+            if self.step == "folder":
+                self.guide(
+                    "Step 1 of 7: Choose the folder with your clean source media.\n\n"
+                    "Use a folder with normal videos/audio. For testing, avoid old generated "
+                    "files like archive.mkv, 480p.mkv, or soundtrack.flac.\n\n"
+                    "Press Continue to scan the folder and calculate maximum sizes."
+                )
+                if self.app.folder is not None:
+                    self.set_answer(str(self.app.folder), password=False)
+                else:
+                    current = self.answer_input() or str(Path.cwd())
+                    self.set_answer(current, password=False)
+                self.set_status("idle - waiting for folder")
+            elif self.step == "settings":
+                self.guide(
+                    "Step 2 of 7: Choose how cautious the plan should be.\n\n"
+                    "The scan is done. Maximum capacity for this folder:\n\n"
+                    f"1. Conservative, recommended: {format_bytes(self.app.conservative_report.recommended_total)}\n"
+                    f"2. Conservative, technical max: {format_bytes(self.app.conservative_report.technical_total)}\n"
+                    f"3. Aggressive 480p, recommended: {format_bytes(self.app.aggressive_report.recommended_total)}\n"
+                    f"4. Aggressive 480p, technical max: {format_bytes(self.app.aggressive_report.technical_total)}\n\n"
+                    "Type 1, 2, 3, or 4. Recommended means less suspicious. Technical max means more obvious."
+                )
+                self.set_answer("1", password=False)
+                self.set_status("idle - choose capacity mode")
+            elif self.step == "size":
+                max_size = self.selected_max_size()
+                self.guide(
+                    "Step 3 of 7: Choose the virtual disk size.\n\n"
+                    f"Selected maximum: {format_bytes(max_size)}.\n"
+                    "Type the size you want, for example 512MB or 4GB. "
+                    "The default below uses the selected maximum."
+                )
+                self.set_answer(tui_size_token(max_size), password=False)
+                self.set_status("idle - choose disk size")
+            elif self.step == "plan":
+                plan = self.app.plan
+                self.guide(
+                    "Step 4 of 7: Review the plan.\n\n"
+                    "The log below lists what will be created. Type yes and press Continue "
+                    "to create carriers, or type no to skip creation and go to formatting."
+                )
+                self.set_answer("yes", password=False)
+                self.set_status("idle - review plan")
+                if plan is not None:
+                    self.render_plan_summary(plan)
+            elif self.step == "format_label":
+                self.guide(
+                    "Step 5 of 7: Format the encrypted volume.\n\n"
+                    "Formatting writes encrypted MediaFS metadata into the prepared spans. "
+                    "It does not create a manifest file.\n\n"
+                    "Enter a volume label."
+                )
+                self.set_answer(DEFAULT_VOLUME_LABEL, password=False)
+                self.set_status("idle - enter volume label")
+            elif self.step == "format_password":
+                self.guide("Enter the password for this MediaFS volume.")
+                self.set_answer("", password=True)
+                self.set_status("idle - enter password")
+            elif self.step == "format_confirm":
+                self.guide("Confirm the password.")
+                self.set_answer("", password=True)
+                self.set_status("idle - confirm password")
+            elif self.step == "mount_point":
+                self.guide(
+                    "Step 6 of 7: Mount the volume.\n\n"
+                    "Enter an unused Windows drive letter or mount point, for example X:."
+                )
+                self.set_answer(self.mountpoint, password=False)
+                self.set_status("idle - enter mount point")
+            elif self.step == "mount_password":
+                self.guide("Enter the volume password to mount.")
+                self.set_answer("", password=True)
+                self.set_status("idle - enter mount password")
+            elif self.step == "done":
+                self.guide(
+                    "Step 7 of 7: Done.\n\n"
+                    "If mounted, keep this process open. Use Ctrl+Q or Quit when finished."
+                )
+                self.set_answer("", password=False)
+                self.set_status("done")
+
+        def selected_max_size(self) -> int:
+            if self.selected_mode == "aggressive":
+                report = self.app.aggressive_report
+            else:
+                report = self.app.conservative_report
+            return report.technical_total if self.selected_basis == "technical" else report.recommended_total
+
+        def continue_step(self) -> None:
+            if self.step == "folder":
+                self.scan_folder()
+            elif self.step == "settings":
+                self.choose_settings()
+            elif self.step == "size":
+                self.build_plan()
+            elif self.step == "plan":
+                if self.answer_input().lower() in {"y", "yes"}:
+                    self.create_carriers()
+                else:
+                    self.transition("format_label")
+            elif self.step == "format_label":
+                self.label = self.answer_input() or DEFAULT_VOLUME_LABEL
+                self.transition("format_password")
+            elif self.step == "format_password":
+                self.password = self.answer_input()
+                if not self.password:
+                    self.write_log("ERROR: Password must not be empty.")
+                    return
+                self.transition("format_confirm")
+            elif self.step == "format_confirm":
+                if not hmac.compare_digest(self.password, self.answer_input()):
+                    self.write_log("ERROR: Passwords do not match.")
+                    return
+                self.format_volume()
+            elif self.step == "mount_point":
+                self.mountpoint = self.answer_input() or "X:"
+                self.transition("mount_password")
+            elif self.step == "mount_password":
+                self.password = self.answer_input()
+                if not self.password:
+                    self.write_log("ERROR: Password is required.")
+                    return
+                self.mount_volume()
+
+        def scan_folder(self) -> None:
+            folder = Path(self.answer_input()).expanduser().resolve()
+            self.clean_log()
+            if not folder.exists() or not folder.is_dir():
+                self.set_status("ERROR - invalid folder")
+                self.write_log(f"ERROR: Folder does not exist or is not a directory: {folder}")
+                return
+            self.app.folder = folder
+            self.app.recursive = True
+            self.command_log(f"python .\\mediafs.py prepare {format_path(folder)} --recursive")
+
+            def target():
+                conservative = build_prepare_report(folder, "conservative", True)
+                aggressive = build_prepare_report(folder, "aggressive", True)
+                return conservative, aggressive
+
+            def success(result) -> None:
+                conservative, aggressive = result
+                self.app.conservative_report = conservative
+                self.app.aggressive_report = aggressive
+                self.write_log(f"Source media files: {len(conservative.files)}")
+                self.write_log(f"Conservative recommended max: {format_bytes(conservative.recommended_total)}")
+                self.write_log(f"Conservative technical max: {format_bytes(conservative.technical_total)}")
+                self.write_log(f"Aggressive recommended max: {format_bytes(aggressive.recommended_total)}")
+                self.write_log(f"Aggressive technical max: {format_bytes(aggressive.technical_total)}")
+                for warning in conservative.warnings:
+                    self.write_log(f"Warning: {warning}")
+                self.transition("settings")
+
+            self.run_background("Scanning and calculating maximums", target, success)
+
+        def choose_settings(self) -> None:
+            choice = self.answer_input() or "1"
+            options = {
+                "1": ("conservative", "recommended"),
+                "2": ("conservative", "technical"),
+                "3": ("aggressive", "recommended"),
+                "4": ("aggressive", "technical"),
+            }
+            if choice not in options:
+                self.write_log("ERROR: Type 1, 2, 3, or 4.")
+                return
+            self.selected_mode, self.selected_basis = options[choice]
+            self.write_log(f"Selected: {self.selected_mode}, {self.selected_basis}")
+            self.transition("size")
+
+        def build_plan(self) -> None:
+            if self.app.folder is None:
+                self.write_log("ERROR: Choose a folder first.")
+                return
+            try:
+                size_text = self.answer_input()
+                self.selected_size = parse_size(size_text)
+            except argparse.ArgumentTypeError as exc:
+                self.write_log(f"ERROR: {exc}")
+                return
+            self.clean_log()
+            self.command_log(
+                f"python .\\mediafs.py prepare-plan {format_path(self.app.folder)} "
+                f"--recursive --size {size_text} --mode {self.selected_mode} "
+                f"--capacity-basis {self.selected_basis}"
+            )
+
+            def target():
+                return build_preparation_plan(
+                    folder=self.app.folder,
+                    mode=self.selected_mode,
+                    recursive=True,
+                    requested_bytes=self.selected_size,
+                    capacity_basis=self.selected_basis,
+                    block_size=DEFAULT_BLOCK_SIZE,
+                )
+
+            def success(plan: PreparationPlan) -> None:
+                self.app.plan = plan
+                self.transition("plan")
+
+            self.run_background("Building preparation plan", target, success)
+
+        def render_plan_summary(self, plan: PreparationPlan) -> None:
+            self.clean_log()
+            self.write_log(f"Requested size: {format_bytes(plan.requested_bytes)}")
+            self.write_log(f"Planned writable size: {format_bytes(plan.planned_total)}")
+            self.write_log(f"Remaining gap: {format_bytes(plan.gap)}")
+            if plan.required_tools:
+                self.write_log(f"Tools needed: {', '.join(plan.required_tools)}")
+            for warning in plan.warnings:
+                self.write_log(f"Warning: {warning}")
+            for index, carrier in enumerate(plan.selected, start=1):
+                self.write_log(
+                    f"{index}. {carrier.strategy.carrier_type}: "
+                    f"{format_bytes(carrier.planned_bytes)} -> {format_path(carrier.strategy.carrier_path)}"
+                )
+
+        def create_carriers(self) -> None:
+            plan = self.app.plan
+            if plan is None:
+                self.write_log("ERROR: Build a plan first.")
+                return
+            self.clean_log()
+            self.command_log(
+                f"python .\\mediafs.py prepare-carriers {format_path(plan.folder)} "
+                f"--recursive --size {tui_size_token(plan.requested_bytes)} "
+                f"--mode {plan.mode} --capacity-basis {plan.capacity_basis} --yes"
+            )
+
+            def target():
+                preflight_direct_carrier_creation(plan)
+                created_spans: list[Span] = []
+                for carrier in plan.selected:
+                    if is_directly_buildable_planned_carrier(carrier):
+                        created_spans.extend(create_direct_planned_carrier(carrier))
+                return created_spans
+
+            def success(created_spans: list[Span]) -> None:
+                self.app.created_spans = created_spans
+                self.write_log("DONE: Carrier creation finished.")
+                for span in created_spans:
+                    self.write_log(
+                        f"Created {format_bytes(span.length)} in {format_path(span.file_path)}"
+                    )
+                self.transition("format_label")
+
+            self.run_background("Creating carrier files", target, success)
+
+        def format_volume(self) -> None:
+            if self.app.folder is None:
+                self.write_log("ERROR: Choose a folder first.")
+                return
+            self.clean_log()
+            self.write_log("Formatting encrypted metadata. This may take a moment.")
+
+            def target():
+                return format_encrypted_mediafs(
+                    self.app.folder,
+                    self.password,
+                    self.label,
+                    True,
+                    DEFAULT_BLOCK_SIZE,
+                )
+
+            def success(volume: EncryptedVolume) -> None:
+                self.app.formatted = True
+                self.write_log("DONE: Volume formatted.")
+                self.write_log(f"Usable size: {format_bytes(volume.store.usable_size)}")
+                self.transition("mount_point")
+
+            self.run_background("Formatting encrypted volume", target, success)
+
+        def mount_volume(self) -> None:
+            if self.app.folder is None:
+                self.write_log("ERROR: Choose a folder first.")
+                return
+            self.clean_log()
+            self.command_log(
+                f"python .\\mediafs.py mount {format_path(self.app.folder)} {self.mountpoint} "
+                "--recursive --include-mkv-void --include-pcm --include-mp4-free --include-mp4-uuid"
+            )
+
+            def target():
+                fs = create_media_file_system(
+                    self.mountpoint,
+                    self.app.folder,
+                    self.password,
+                    recursive=True,
+                    block_size=DEFAULT_BLOCK_SIZE,
+                    include_pcm=True,
+                    include_mp4_free=True,
+                    include_mp4_uuid=True,
+                    include_mkv_void=True,
+                    verbose=False,
+                )
+                fs.start()
+                return fs
+
+            def success(fs) -> None:
+                self.app.mounted_fs = fs
+                self.write_log(f"DONE: Mounted at {self.mountpoint}. Keep this window open.")
+                self.transition("done")
+
+            self.run_background("Mounting volume", target, success)
+
+    class MediaFSTuiApp(App):
+        TITLE = "MediaFS"
+        CSS = """
+        .screen {
+            padding: 1 2;
+        }
+        .title {
+            text-style: bold;
+            margin-bottom: 1;
+        }
+        .buttons {
+            height: auto;
+            margin: 1 0;
+        }
+        Input, Select {
+            margin-bottom: 1;
+        }
+        #status {
+            margin: 1 0;
+            text-style: bold;
+        }
+        RichLog {
+            height: 1fr;
+            border: solid $primary;
+        }
+        """
+        BINDINGS = [("q", "quit", "Quit")]
+
+        def __init__(self):
+            super().__init__()
+            self.folder: Path | None = None
+            self.recursive = True
+            self.report: PrepareReport | None = None
+            self.conservative_report: PrepareReport | None = None
+            self.aggressive_report: PrepareReport | None = None
+            self.plan: PreparationPlan | None = None
+            self.created_spans: list[Span] = []
+            self.formatted = False
+            self.mounted_fs = None
+
+        def on_mount(self) -> None:
+            self.push_screen(GuidedWizardScreen())
+
+        def action_quit(self) -> None:
+            if self.mounted_fs is not None:
+                try:
+                    self.mounted_fs.stop()
+                except Exception:
+                    pass
+            self.exit()
+
+    MediaFSTuiApp().run()
     return 0
 
 
@@ -3295,6 +4943,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.set_defaults(func=prepare_command)
 
+    tui = subparsers.add_parser(
+        "tui",
+        help="open the interactive rich text wizard",
+    )
+    tui.set_defaults(func=rich_wizard_command)
+
     prepare_plan = subparsers.add_parser(
         "prepare-plan",
         help="dry-run carrier selection for a requested concealed disk size",
@@ -3304,7 +4958,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--size",
         required=True,
         type=parse_size,
-        help="requested concealed disk size, e.g. 256MiB, 4GiB",
+        help="requested concealed disk size, e.g. 256MB, 4GB",
     )
     prepare_plan.add_argument(
         "--mode",
@@ -3350,7 +5004,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--size",
         required=True,
         type=parse_size,
-        help="requested concealed disk size, e.g. 256MiB, 4GiB",
+        help="requested concealed disk size, e.g. 256MB, 4GB",
     )
     prepare_carriers.add_argument(
         "--mode",
@@ -3386,6 +5040,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow likely prepared/generated carrier files to be used as planning sources",
     )
     prepare_carriers.add_argument(
+        "--output-policy",
+        choices=("copy", "replace-originals"),
+        default="copy",
+        help="copy creates prepared carriers beside sources; replace-originals removes original videos after replacement carriers are created",
+    )
+    prepare_carriers.add_argument(
         "--yes",
         action="store_true",
         help="create directly buildable carrier files",
@@ -3407,7 +5067,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--padding-size",
         required=True,
         type=parse_size,
-        help="padding payload to add, e.g. 64MiB, 512MiB, 1GiB",
+        help="padding payload to add, e.g. 64MB, 512MB, 1GB",
     )
     flac_add_padding.set_defaults(func=flac_add_padding_command)
 
@@ -3420,7 +5080,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--data-size",
         required=True,
         type=parse_size,
-        help="PCM data chunk size, e.g. 64MiB, 512MiB, 1GiB",
+        help="PCM data chunk size, e.g. 64MB, 512MB, 1GB",
     )
     wav_create.add_argument(
         "--sample-rate",
@@ -3451,7 +5111,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--free-size",
         required=True,
         type=parse_size,
-        help="MP4 free box payload size, e.g. 64MiB, 512MiB, 1GiB",
+        help="MP4 free box payload size, e.g. 64MB, 512MB, 1GB",
     )
     mp4_create.set_defaults(func=mp4_create_free_carrier_command)
 
@@ -3464,7 +5124,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--payload-size",
         required=True,
         type=parse_size,
-        help="MP4 uuid box payload size, e.g. 64MiB, 512MiB, 1GiB",
+        help="MP4 uuid box payload size, e.g. 64MB, 512MB, 1GB",
     )
     mp4_uuid_create.set_defaults(func=mp4_create_uuid_carrier_command)
 
@@ -3477,7 +5137,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--void-size",
         required=True,
         type=parse_size,
-        help="MKV Void payload size, e.g. 64MiB, 512MiB, 1GiB",
+        help="MKV Void payload size, e.g. 64MB, 512MB, 1GB",
     )
     mkv_void_create.set_defaults(func=mkv_create_void_carrier_command)
 
