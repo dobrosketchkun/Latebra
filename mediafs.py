@@ -85,6 +85,8 @@ SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * MIB
 DEFAULT_VOLUME_LABEL = "MediaFS"
+DEFAULT_MOUNTPOINT = "X:"
+MEDIA_FOLDER_PLACEHOLDER = "path-to-media-folder"
 DEFAULT_SDDL = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
 GENERATED_SOURCE_SUFFIXES = (
     " archive",
@@ -3589,7 +3591,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         console.print("COPY: " + escape_markup(command))
 
     def mount_volume_interactively(folder: Path, recursive: bool) -> None:
-        mountpoint = normalize_mountpoint(Prompt.ask("Mount point", default="X:"))
+        mountpoint = normalize_mountpoint(Prompt.ask("Mount point", default=DEFAULT_MOUNTPOINT))
         mount_password = getpass.getpass("Password: ")
         print_command(
             f"python .\\mediafs.py mount {command_path(folder)} {mountpoint}"
@@ -3668,10 +3670,9 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         "and requires an explicit confirmation.",
     )
 
-    default_folder = Path.cwd() / "videos"
     folder_text = Prompt.ask(
         "Media folder",
-        default=str(default_folder if default_folder.is_dir() else Path.cwd()),
+        default=str(Path.cwd()),
     )
     folder = Path(folder_text).expanduser().resolve()
     if not folder.exists() or not folder.is_dir():
@@ -3936,15 +3937,14 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
 
     class FolderScreen(WizardScreen):
         def compose(self):
-            default_folder = Path.cwd() / "videos"
-            default_folder_text = str(default_folder if default_folder.is_dir() else Path.cwd())
+            default_folder_text = str(Path.cwd())
             yield Header()
             yield Container(
                 Static("Step 1: Source Folder", classes="title"),
                 Static("Choose the folder containing clean source media files."),
                 Static("Tip: use a fresh test folder. Repeated runs in the same folder create numbered carrier names."),
                 Static("Media folder path"),
-                Input(value=default_folder_text, placeholder="D:\\media-folder", id="folder"),
+                Input(value=default_folder_text, placeholder=MEDIA_FOLDER_PLACEHOLDER, id="folder"),
                 Checkbox("Scan recursively", value=True, id="recursive"),
                 Horizontal(
                     Button("Scan", id="scan", variant="primary"),
@@ -4282,7 +4282,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 Static("Step 5: Mount", classes="title"),
                 Static("Choose an unused Windows drive letter or mount point."),
                 Static("Mount point"),
-                Input(value="X:", placeholder="X:", id="mountpoint"),
+                Input(value=DEFAULT_MOUNTPOINT, placeholder=DEFAULT_MOUNTPOINT, id="mountpoint"),
                 Static("Password"),
                 Input(placeholder="Password", password=True, id="password"),
                 Horizontal(
@@ -4320,7 +4320,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             password = self.query_one("#password", Input).value
             self.clean_log()
             if not mountpoint:
-                self.write_log("ERROR: Mount point is required, e.g. X:")
+                self.write_log(f"ERROR: Mount point is required, e.g. {DEFAULT_MOUNTPOINT}")
                 return
             if not password:
                 self.write_log("ERROR: Password is required.")
@@ -4374,8 +4374,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
 
     class GuidedWizardScreen(WizardScreen):
         def compose(self):
-            default_folder = Path.cwd() / "videos"
-            default_folder_text = str(default_folder if default_folder.is_dir() else Path.cwd())
+            default_folder_text = str(Path.cwd())
             yield Header()
             yield Container(
                 Static("MediaFS Setup Wizard", classes="title"),
@@ -4402,7 +4401,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             self.selected_size = 0
             self.label = DEFAULT_VOLUME_LABEL
             self.password = ""
-            self.mountpoint = "X:"
+            self.mountpoint = DEFAULT_MOUNTPOINT
             self.render_step()
 
         def answer_input(self) -> str:
@@ -4518,7 +4517,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             elif self.step == "mount_point":
                 self.guide(
                     "Step 6 of 7: Mount the volume.\n\n"
-                    "Enter an unused Windows drive letter or mount point, for example X:."
+                    f"Enter an unused Windows drive letter or mount point, for example {DEFAULT_MOUNTPOINT}."
                 )
                 self.set_answer(self.mountpoint, password=False)
                 self.set_status("idle - enter mount point")
@@ -4570,7 +4569,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                     return
                 self.format_volume()
             elif self.step == "mount_point":
-                self.mountpoint = self.answer_input() or "X:"
+                self.mountpoint = self.answer_input() or DEFAULT_MOUNTPOINT
                 self.transition("mount_password")
             elif self.step == "mount_password":
                 self.password = self.answer_input()
@@ -5257,7 +5256,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="mount the encrypted flat filesystem through WinFsp",
     )
     mount.add_argument("folder", help="folder containing prepared carrier files")
-    mount.add_argument("mountpoint", help="drive or directory mount point, e.g. X:")
+    mount.add_argument("mountpoint", help=f"drive or directory mount point, e.g. {DEFAULT_MOUNTPOINT}")
     mount.add_argument(
         "--recursive",
         action="store_true",
