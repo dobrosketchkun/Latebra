@@ -1,8 +1,7 @@
-"""Preparation and carrier discovery CLI for the media-backed disk prototype.
+"""Latebra preparation, carrier discovery, encryption, and mount CLI.
 
-This is the new implementation entrypoint. It does not mount a filesystem yet;
-`blobfs.py` remains a working WinFsp reference while this file builds the
-media preparation, span discovery, and capacity-estimation layers.
+`blobfs.py` remains a historical WinFsp reference; this file contains the
+current prototype implementation.
 """
 
 from __future__ import annotations
@@ -84,7 +83,7 @@ SCRYPT_N = 2**15
 SCRYPT_R = 8
 SCRYPT_P = 1
 SCRYPT_MAXMEM = 256 * MIB
-DEFAULT_VOLUME_LABEL = "MediaFS"
+DEFAULT_VOLUME_LABEL = "Latebra"
 DEFAULT_MOUNTPOINT = "X:"
 MEDIA_FOLDER_PLACEHOLDER = "path-to-media-folder"
 DEFAULT_SDDL = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"
@@ -703,7 +702,7 @@ def format_minimal_filesystem(volume: EncryptedVolume) -> None:
     save_fs_metadata(volume, empty_fs_metadata(volume))
 
 
-def validate_mediafs_name(name: str) -> str:
+def validate_latebra_name(name: str) -> str:
     normalized = name.strip().replace("\\", "/")
     if not normalized:
         raise ValueError("file name must not be empty")
@@ -714,16 +713,16 @@ def validate_mediafs_name(name: str) -> str:
     return normalized
 
 
-def normalize_created_mediafs_name(name: str) -> str:
-    name = validate_mediafs_name(name)
+def normalize_created_latebra_name(name: str) -> str:
+    name = validate_latebra_name(name)
     stem, dot, suffix = name.partition(".")
     if dot and name.upper() == name and stem and suffix:
         return name.lower()
     return name
 
 
-def resolve_mediafs_name(metadata: dict, name: str) -> str:
-    name = validate_mediafs_name(name)
+def resolve_latebra_name(metadata: dict, name: str) -> str:
+    name = validate_latebra_name(name)
     if name in metadata["files"]:
         return name
     folded = name.casefold()
@@ -776,9 +775,9 @@ def update_entry_blocks(entry: dict, blocks: list[int]) -> None:
     entry["extents"] = compress_block_extents(blocks)
 
 
-def mediafs_name_exists(metadata: dict, name: str) -> bool:
+def latebra_name_exists(metadata: dict, name: str) -> bool:
     try:
-        resolve_mediafs_name(metadata, name)
+        resolve_latebra_name(metadata, name)
     except ValueError:
         return False
     return True
@@ -807,13 +806,13 @@ def allocate_data_blocks(volume: EncryptedVolume, metadata: dict, count: int) ->
     raise ValueError("not enough free blocks")
 
 
-def put_mediafs_file(volume: EncryptedVolume, source_path: Path, name: str) -> dict:
-    name = validate_mediafs_name(name)
+def put_latebra_file(volume: EncryptedVolume, source_path: Path, name: str) -> dict:
+    name = validate_latebra_name(name)
     if not source_path.exists() or not source_path.is_file():
         raise ValueError(f"source file does not exist: {source_path}")
 
     metadata = load_fs_metadata(volume)
-    if mediafs_name_exists(metadata, name):
+    if latebra_name_exists(metadata, name):
         raise ValueError(f"file already exists: {name}")
 
     file_size = source_path.stat().st_size
@@ -837,11 +836,11 @@ def put_mediafs_file(volume: EncryptedVolume, source_path: Path, name: str) -> d
     return entry
 
 
-def get_mediafs_file(volume: EncryptedVolume, name: str, output_path: Path) -> dict:
-    name = validate_mediafs_name(name)
+def get_latebra_file(volume: EncryptedVolume, name: str, output_path: Path) -> dict:
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        entry = metadata["files"][resolve_mediafs_name(metadata, name)]
+        entry = metadata["files"][resolve_latebra_name(metadata, name)]
     except ValueError as exc:
         raise ValueError(f"file not found: {name}") from exc
     if output_path.exists():
@@ -860,11 +859,11 @@ def get_mediafs_file(volume: EncryptedVolume, name: str, output_path: Path) -> d
     return entry
 
 
-def remove_mediafs_file(volume: EncryptedVolume, name: str) -> dict:
-    name = validate_mediafs_name(name)
+def remove_latebra_file(volume: EncryptedVolume, name: str) -> dict:
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        entry = metadata["files"].pop(resolve_mediafs_name(metadata, name))
+        entry = metadata["files"].pop(resolve_latebra_name(metadata, name))
     except ValueError as exc:
         raise ValueError(f"file not found: {name}") from exc
     save_fs_metadata(volume, metadata)
@@ -872,15 +871,15 @@ def remove_mediafs_file(volume: EncryptedVolume, name: str) -> dict:
     return entry
 
 
-def list_mediafs_files(volume: EncryptedVolume) -> dict:
+def list_latebra_files(volume: EncryptedVolume) -> dict:
     return load_fs_metadata(volume)
 
 
-def read_mediafs_file_bytes(volume: EncryptedVolume, name: str) -> bytes:
-    name = validate_mediafs_name(name)
+def read_latebra_file_bytes(volume: EncryptedVolume, name: str) -> bytes:
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        entry = metadata["files"][resolve_mediafs_name(metadata, name)]
+        entry = metadata["files"][resolve_latebra_name(metadata, name)]
     except ValueError as exc:
         raise ValueError(f"file not found: {name}") from exc
 
@@ -959,17 +958,17 @@ def write_file_range_to_blocks(
         data_offset += chunk_size
 
 
-def write_mediafs_file_bytes(
+def write_latebra_file_bytes(
     volume: EncryptedVolume,
     name: str,
     data: bytes,
     *,
     flush: bool = True,
 ) -> dict:
-    name = validate_mediafs_name(name)
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        storage_name = resolve_mediafs_name(metadata, name)
+        storage_name = resolve_latebra_name(metadata, name)
     except ValueError:
         storage_name = name
     old_entry = metadata["files"].get(storage_name)
@@ -997,7 +996,7 @@ def write_mediafs_file_bytes(
     return entry
 
 
-def resize_mediafs_file(
+def resize_latebra_file(
     volume: EncryptedVolume,
     name: str,
     size: int,
@@ -1006,10 +1005,10 @@ def resize_mediafs_file(
 ) -> dict:
     if size < 0:
         raise ValueError("file size must not be negative")
-    name = validate_mediafs_name(name)
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        storage_name = resolve_mediafs_name(metadata, name)
+        storage_name = resolve_latebra_name(metadata, name)
     except ValueError:
         storage_name = name
 
@@ -1050,13 +1049,13 @@ def resize_mediafs_file(
     return entry
 
 
-def mediafs_file_exists(volume: EncryptedVolume, name: str) -> bool:
-    name = validate_mediafs_name(name)
+def latebra_file_exists(volume: EncryptedVolume, name: str) -> bool:
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
-    return mediafs_name_exists(metadata, name)
+    return latebra_name_exists(metadata, name)
 
 
-def rename_mediafs_file(
+def rename_latebra_file(
     volume: EncryptedVolume,
     old_name: str,
     new_name: str,
@@ -1064,15 +1063,15 @@ def rename_mediafs_file(
     *,
     flush: bool = True,
 ) -> dict:
-    old_name = validate_mediafs_name(old_name)
-    new_name = normalize_created_mediafs_name(new_name)
+    old_name = validate_latebra_name(old_name)
+    new_name = normalize_created_latebra_name(new_name)
     metadata = load_fs_metadata(volume)
     try:
-        old_storage_name = resolve_mediafs_name(metadata, old_name)
+        old_storage_name = resolve_latebra_name(metadata, old_name)
     except ValueError:
         raise ValueError(f"file not found: {old_name}")
     try:
-        existing_new_name = resolve_mediafs_name(metadata, new_name)
+        existing_new_name = resolve_latebra_name(metadata, new_name)
     except ValueError:
         existing_new_name = None
     if existing_new_name is not None and not replace:
@@ -1088,19 +1087,19 @@ def rename_mediafs_file(
     return entry
 
 
-def slice_mediafs_file(volume: EncryptedVolume, name: str, offset: int, length: int) -> bytes:
+def slice_latebra_file(volume: EncryptedVolume, name: str, offset: int, length: int) -> bytes:
     if offset < 0 or length < 0:
         raise ValueError("offset and length must not be negative")
-    name = validate_mediafs_name(name)
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        entry = metadata["files"][resolve_mediafs_name(metadata, name)]
+        entry = metadata["files"][resolve_latebra_name(metadata, name)]
     except ValueError as exc:
         raise ValueError(f"file not found: {name}") from exc
     return read_file_range_from_blocks(volume, entry_blocks(entry), entry["size"], offset, length)
 
 
-def patch_mediafs_file(
+def patch_latebra_file(
     volume: EncryptedVolume,
     name: str,
     patch: bytes,
@@ -1111,10 +1110,10 @@ def patch_mediafs_file(
 ) -> int:
     if offset < 0:
         raise ValueError("offset must not be negative")
-    name = validate_mediafs_name(name)
+    name = validate_latebra_name(name)
     metadata = load_fs_metadata(volume)
     try:
-        storage_name = resolve_mediafs_name(metadata, name)
+        storage_name = resolve_latebra_name(metadata, name)
         entry = metadata["files"][storage_name]
         current_size = entry["size"]
     except ValueError:
@@ -1125,9 +1124,9 @@ def patch_mediafs_file(
         offset = current_size
     new_size = max(current_size, offset + len(patch))
     if new_size != current_size or storage_name not in metadata["files"]:
-        resize_mediafs_file(volume, storage_name, new_size, flush=False)
+        resize_latebra_file(volume, storage_name, new_size, flush=False)
         metadata = load_fs_metadata(volume)
-        storage_name = resolve_mediafs_name(metadata, storage_name)
+        storage_name = resolve_latebra_name(metadata, storage_name)
         entry = metadata["files"][storage_name]
 
     write_file_range_to_blocks(volume, entry_blocks(entry), offset, patch)
@@ -1183,7 +1182,7 @@ def windows_path_to_media_name(file_name: str) -> str | None:
     parts = [part for part in path.parts if part not in {"\\", "/"}]
     if len(parts) != 1:
         raise ValueError("only root-level files are supported in this phase")
-    return validate_mediafs_name(parts[0])
+    return validate_latebra_name(parts[0])
 
 
 def create_media_file_system(
@@ -1278,7 +1277,7 @@ def create_media_file_system(
                 self._used_blocks.discard(block_index)
 
         def _context_from_name_unlocked(self, name: str) -> MountedMediaContext:
-            storage_name = resolve_mediafs_name(self._metadata, name)
+            storage_name = resolve_latebra_name(self._metadata, name)
             entry = self._metadata["files"][storage_name]
             return MountedMediaContext(
                 storage_name,
@@ -1343,7 +1342,7 @@ def create_media_file_system(
                 }
 
             try:
-                storage_name = resolve_mediafs_name(self._metadata, name)
+                storage_name = resolve_latebra_name(self._metadata, name)
                 entry = self._metadata["files"][storage_name]
             except ValueError as exc:
                 raise NTStatusObjectNameNotFound() from exc
@@ -1365,7 +1364,7 @@ def create_media_file_system(
             }
 
         def _ensure_file_unlocked(self, name: str) -> None:
-            if not mediafs_name_exists(self._metadata, name):
+            if not latebra_name_exists(self._metadata, name):
                 raise NTStatusObjectNameNotFound()
 
         @win_operation
@@ -1408,10 +1407,10 @@ def create_media_file_system(
                 raise NTStatusAccessDenied() from exc
             if name is None:
                 raise NTStatusObjectNameCollision()
-            name = normalize_created_mediafs_name(name)
+            name = normalize_created_latebra_name(name)
             if create_options & CREATE_FILE_CREATE_OPTIONS.FILE_DIRECTORY_FILE:
                 raise NTStatusAccessDenied()
-            if mediafs_name_exists(self._metadata, name):
+            if latebra_name_exists(self._metadata, name):
                 raise NTStatusObjectNameCollision()
             context = MountedMediaContext(name)
             context.metadata_dirty = True
@@ -1500,7 +1499,7 @@ def create_media_file_system(
         def get_dir_info_by_name(self, file_context, file_name):
             if not file_context.is_root:
                 raise NTStatusNotADirectory()
-            name = validate_mediafs_name(file_name)
+            name = validate_latebra_name(file_name)
             return {"file_name": name, **self._file_info_unlocked(name)}
 
         @win_operation
@@ -1553,7 +1552,7 @@ def create_media_file_system(
             fsp_cleanup_delete = 0x01
             if flags & fsp_cleanup_delete:
                 try:
-                    storage_name = resolve_mediafs_name(self._metadata, file_context.name)
+                    storage_name = resolve_latebra_name(self._metadata, file_context.name)
                     entry = self._metadata["files"].pop(storage_name)
                     self._release_blocks_unlocked(entry_blocks(entry))
                     save_fs_metadata(self.volume, self._metadata)
@@ -1589,10 +1588,10 @@ def create_media_file_system(
                 new_name = windows_path_to_media_name(new_file_name)
                 if old_name is None or new_name is None:
                     raise ValueError("cannot rename root")
-                new_name = normalize_created_mediafs_name(new_name)
-                old_storage_name = resolve_mediafs_name(self._metadata, old_name)
+                new_name = normalize_created_latebra_name(new_name)
+                old_storage_name = resolve_latebra_name(self._metadata, old_name)
                 try:
-                    existing_new_name = resolve_mediafs_name(self._metadata, new_name)
+                    existing_new_name = resolve_latebra_name(self._metadata, new_name)
                 except ValueError:
                     existing_new_name = None
                 if existing_new_name is not None and not replace_if_exists:
@@ -1631,11 +1630,11 @@ def create_media_file_system(
         persistent_acls=1,
         post_cleanup_when_modified_only=1,
         um_file_context_is_user_context2=1,
-        file_system_name="MediaFS",
+        file_system_name="Latebra",
         debug=debug,
         reject_irp_prior_to_transact0=reject_irp_prior_to_transact0,
     )
-    setattr(file_system, "_mediafs_store", volume.store)
+    setattr(file_system, "_latebra_store", volume.store)
     return file_system
 
 
@@ -2944,7 +2943,7 @@ def open_span_store(
     )
 
 
-def format_encrypted_mediafs(
+def format_encrypted_latebra(
     folder: Path,
     password: str,
     label: str,
@@ -3003,7 +3002,7 @@ def format_path(path: Path) -> str:
 
 
 def print_report(report: PrepareReport) -> None:
-    print("MediaFS prepare report")
+    print("Latebra prepare report")
     print(f"Folder: {format_path(report.folder)}")
     print(f"Mode: {report.mode}")
     print(f"Recursive: {'yes' if report.recursive else 'no'}")
@@ -3050,7 +3049,7 @@ def print_report(report: PrepareReport) -> None:
 
 
 def print_preparation_plan(plan: PreparationPlan) -> None:
-    print("MediaFS preparation plan")
+    print("Latebra preparation plan")
     print(f"Folder: {format_path(plan.folder)}")
     print(f"Mode: {plan.mode}")
     print(f"Recursive: {'yes' if plan.recursive else 'no'}")
@@ -3272,7 +3271,7 @@ def span_info_command(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("MediaFS span store")
+    print("Latebra span store")
     print(f"Folder: {format_path(folder)}")
     print(f"Recursive: {'yes' if args.recursive else 'no'}")
     print(f"Block size: {format_bytes(store.block_size)}")
@@ -3314,7 +3313,7 @@ def crypto_format_command(args: argparse.Namespace) -> int:
         )
 
     try:
-        volume = format_encrypted_mediafs(
+        volume = format_encrypted_latebra(
             folder,
             prompt_password(confirm=True),
             args.label,
@@ -3327,7 +3326,7 @@ def crypto_format_command(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Formatted encrypted MediaFS metadata")
+    print("Formatted encrypted Latebra metadata")
     print(f"Folder: {format_path(folder)}")
     print(f"Label: {args.label}")
     print(f"Block size: {format_bytes(volume.store.block_size)}")
@@ -3360,7 +3359,7 @@ def crypto_open_command(args: argparse.Namespace) -> int:
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Opened encrypted MediaFS metadata")
+    print("Opened encrypted Latebra metadata")
     print(f"Folder: {format_path(folder)}")
     print(f"Label: {superblock['label']}")
     print(f"Format version: {superblock['version']}")
@@ -3396,12 +3395,12 @@ def open_volume_from_args(args: argparse.Namespace) -> EncryptedVolume:
 def fs_ls_command(args: argparse.Namespace) -> int:
     try:
         volume = open_volume_from_args(args)
-        metadata = list_mediafs_files(volume)
+        metadata = list_latebra_files(volume)
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
     files = metadata["files"]
-    print("MediaFS files")
+    print("Latebra files")
     print(f"Count: {len(files)}")
     if not files:
         print("  (empty)")
@@ -3421,12 +3420,12 @@ def fs_put_command(args: argparse.Namespace) -> int:
     name = args.name or source_path.name
     try:
         volume = open_volume_from_args(args)
-        entry = put_mediafs_file(volume, source_path, name)
+        entry = put_latebra_file(volume, source_path, name)
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Stored file in MediaFS")
-    print(f"Name: {validate_mediafs_name(name)}")
+    print("Stored file in Latebra")
+    print(f"Name: {validate_latebra_name(name)}")
     print(f"Size: {format_bytes(entry['size'])}")
     print(f"Blocks: {entry_block_count(entry)}")
     return 0
@@ -3436,12 +3435,12 @@ def fs_get_command(args: argparse.Namespace) -> int:
     output_path = Path(args.output).expanduser().resolve()
     try:
         volume = open_volume_from_args(args)
-        entry = get_mediafs_file(volume, args.name, output_path)
+        entry = get_latebra_file(volume, args.name, output_path)
     except (OSError, RuntimeError, ValueError, FileExistsError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Extracted file from MediaFS")
-    print(f"Name: {validate_mediafs_name(args.name)}")
+    print("Extracted file from Latebra")
+    print(f"Name: {validate_latebra_name(args.name)}")
     print(f"Output: {format_path(output_path)}")
     print(f"Size: {format_bytes(entry['size'])}")
     return 0
@@ -3450,12 +3449,12 @@ def fs_get_command(args: argparse.Namespace) -> int:
 def fs_rm_command(args: argparse.Namespace) -> int:
     try:
         volume = open_volume_from_args(args)
-        entry = remove_mediafs_file(volume, args.name)
+        entry = remove_latebra_file(volume, args.name)
     except (OSError, RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
-    print("Removed file from MediaFS")
-    print(f"Name: {validate_mediafs_name(args.name)}")
+    print("Removed file from Latebra")
+    print(f"Name: {validate_latebra_name(args.name)}")
     print(f"Freed blocks: {entry_block_count(entry)}")
     return 0
 
@@ -3491,7 +3490,7 @@ def mount_command(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from exc
 
     try:
-        print(f"Starting MediaFS from {folder}")
+        print(f"Starting Latebra from {folder}")
         fs.start()
         print(f"Mounted at {mountpoint}. Press Enter or Ctrl+C to stop.")
         try:
@@ -3499,12 +3498,12 @@ def mount_command(args: argparse.Namespace) -> int:
         except (EOFError, KeyboardInterrupt):
             pass
     finally:
-        print("Stopping MediaFS")
+        print("Stopping Latebra")
         fs.stop()
-        store = getattr(fs, "_mediafs_store", None)
+        store = getattr(fs, "_latebra_store", None)
         if store is not None:
             store.close()
-        print("MediaFS stopped")
+        print("Latebra stopped")
     return 0
 
 
@@ -3544,7 +3543,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         mountpoint = normalize_mountpoint(Prompt.ask("Mount point", default=DEFAULT_MOUNTPOINT))
         mount_password = getpass.getpass("Password: ")
         print_command(
-            f"python .\\mediafs.py mount {command_path(folder)} {mountpoint}"
+            f"python .\\latebra.py mount {command_path(folder)} {mountpoint}"
             f"{' --recursive' if recursive else ''} "
             "--include-mkv-void --include-mkv-pcm --include-mp4-free"
         )
@@ -3566,7 +3565,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
             input()
         finally:
             fs.stop()
-            store = getattr(fs, "_mediafs_store", None)
+            store = getattr(fs, "_latebra_store", None)
             if store is not None:
                 store.close()
             console.print("Unmounted.")
@@ -3611,7 +3610,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
             console.print(f"[yellow]Warning:[/yellow] {warning}")
 
     show_panel(
-        "MediaFS Setup Wizard",
+        "Latebra Setup Wizard",
         "This is a step-by-step text wizard.\n\n"
         "It will scan a clean media folder, show maximum possible sizes, ask what size "
         "you want, create prepared carrier files, optionally format the encrypted volume, "
@@ -3665,7 +3664,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
                 f"1 and {MAX_PCM_STORAGE_TRACKS_PER_VIDEO}"
             )
     print_command(
-        f"python .\\mediafs.py prepare {command_path(folder)}"
+        f"python .\\latebra.py prepare {command_path(folder)}"
         + (" --mode aggressive" if mode == "aggressive" else "")
         + (
             f" --pcm-tracks-per-video {pcm_tracks_per_video}"
@@ -3707,7 +3706,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from exc
 
     print_command(
-        f"python .\\mediafs.py prepare-plan {command_path(folder)} "
+        f"python .\\latebra.py prepare-plan {command_path(folder)} "
         f"--size {size_text} --mode {mode} --capacity-basis {capacity_basis}"
         f"{f' --pcm-tracks-per-video {pcm_tracks_per_video}' if mode == 'aggressive' else ''}"
         f"{' --recursive' if recursive else ''}"
@@ -3760,7 +3759,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
     if Confirm.ask("Create prepared carriers now?", default=False):
         policy_arg = "replace-originals" if output_policy == "replace" else "copy"
         print_command(
-            f"python .\\mediafs.py prepare-carriers {command_path(folder)} "
+            f"python .\\latebra.py prepare-carriers {command_path(folder)} "
             f"--size {size_text} --mode {mode} --capacity-basis {capacity_basis}"
             f"{f' --pcm-tracks-per-video {pcm_tracks_per_video}' if mode == 'aggressive' else ''}"
             f"{' --recursive' if recursive else ''} --output-policy {policy_arg} --yes"
@@ -3794,7 +3793,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
                 )
 
     formatted_now = False
-    if Confirm.ask("Format encrypted MediaFS metadata now?", default=False):
+    if Confirm.ask("Format encrypted Latebra metadata now?", default=False):
         label = Prompt.ask("Volume label", default=DEFAULT_VOLUME_LABEL)
         password = getpass.getpass("Password: ")
         confirm_password = getpass.getpass("Confirm password: ")
@@ -3803,7 +3802,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
         if not hmac.compare_digest(password, confirm_password):
             raise SystemExit("Passwords do not match")
         with console.status("Formatting encrypted volume metadata..."):
-            volume = format_encrypted_mediafs(
+            volume = format_encrypted_latebra(
                 folder,
                 password,
                 label,
@@ -3816,7 +3815,7 @@ def rich_wizard_command(args: argparse.Namespace) -> int:
     mount_question = (
         "Mount now?"
         if formatted_now
-        else "Mount existing encrypted MediaFS metadata from this folder now?"
+        else "Mount existing encrypted Latebra metadata from this folder now?"
     )
     if Confirm.ask(mount_question, default=False):
         mount_volume_interactively(folder, recursive)
@@ -3933,7 +3932,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 self.write_log(f"ERROR: Folder does not exist or is not a directory: {folder}")
                 return
             self.command_log(
-                f"python .\\mediafs.py prepare {format_path(folder)}"
+                f"python .\\latebra.py prepare {format_path(folder)}"
                 f"{' --recursive' if recursive else ''}"
             )
 
@@ -4035,7 +4034,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
             self.clean_log()
             self.command_log(
-                f"python .\\mediafs.py prepare-plan {format_path(self.app.folder)} "
+                f"python .\\latebra.py prepare-plan {format_path(self.app.folder)} "
                 f"--size {size_text} --mode {mode} --capacity-basis {capacity_basis}"
                 f"{f' --pcm-tracks-per-video {pcm_tracks_per_video}' if mode == 'aggressive' else ''}"
                 f"{' --recursive' if self.app.recursive else ''}"
@@ -4104,7 +4103,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             self.clean_log()
             self.write_log("Clean-folder warning: delete old generated carriers before repeating tests.")
             self.command_log(
-                f"python .\\mediafs.py prepare-carriers {format_path(plan.folder)} "
+                f"python .\\latebra.py prepare-carriers {format_path(plan.folder)} "
                 f"--size {format_bytes(plan.requested_bytes).replace(' ', '')} "
                 f"--mode {plan.mode} --capacity-basis {plan.capacity_basis}"
                 f"{f' --pcm-tracks-per-video {self.app.pcm_tracks_per_video}' if plan.mode == 'aggressive' else ''}"
@@ -4161,7 +4160,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             yield Header()
             yield Container(
                 Static("Step 4: Format Encrypted Volume", classes="title"),
-                Static("This writes encrypted MediaFS metadata into the prepared carrier spans."),
+                Static("This writes encrypted Latebra metadata into the prepared carrier spans."),
                 Static("Volume label"),
                 Input(value=DEFAULT_VOLUME_LABEL, placeholder="Volume label", id="label"),
                 Static("Password"),
@@ -4208,7 +4207,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
 
             def target():
-                return format_encrypted_mediafs(
+                return format_encrypted_latebra(
                     self.app.folder,
                     password,
                     label,
@@ -4276,7 +4275,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 self.write_log("ERROR: Password is required.")
                 return
             self.command_log(
-                f"python .\\mediafs.py mount {format_path(self.app.folder)} {mountpoint}"
+                f"python .\\latebra.py mount {format_path(self.app.folder)} {mountpoint}"
                 f"{' --recursive' if self.app.recursive else ''} --include-mkv-void --include-mkv-pcm --include-mp4-free"
             )
 
@@ -4327,7 +4326,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             default_folder_text = str(Path.cwd())
             yield Header()
             yield Container(
-                Static("MediaFS Setup Wizard", classes="title"),
+                Static("Latebra Setup Wizard", classes="title"),
                 Static("", id="guide"),
                 Input(value=default_folder_text, id="answer"),
                 Horizontal(
@@ -4450,14 +4449,14 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             elif self.step == "format_label":
                 self.guide(
                     "Step 5 of 7: Format the encrypted volume.\n\n"
-                    "Formatting writes encrypted MediaFS metadata into the prepared spans. "
+                    "Formatting writes encrypted Latebra metadata into the prepared spans. "
                     "It does not create a manifest file.\n\n"
                     "Enter a volume label."
                 )
                 self.set_answer(DEFAULT_VOLUME_LABEL, password=False)
                 self.set_status("idle - enter volume label")
             elif self.step == "format_password":
-                self.guide("Enter the password for this MediaFS volume.")
+                self.guide("Enter the password for this Latebra volume.")
                 self.set_answer("", password=True)
                 self.set_status("idle - enter password")
             elif self.step == "format_confirm":
@@ -4537,7 +4536,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
             self.app.folder = folder
             self.app.recursive = True
-            self.command_log(f"python .\\mediafs.py prepare {format_path(folder)} --recursive")
+            self.command_log(f"python .\\latebra.py prepare {format_path(folder)} --recursive")
 
             def target():
                 conservative = build_prepare_report(folder, "conservative", True)
@@ -4626,7 +4625,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
             self.clean_log()
             self.command_log(
-                f"python .\\mediafs.py prepare-plan {format_path(self.app.folder)} "
+                f"python .\\latebra.py prepare-plan {format_path(self.app.folder)} "
                 f"--recursive --size {size_text} --mode {self.selected_mode} "
                 f"--capacity-basis {self.selected_basis}"
                 f"{f' --pcm-tracks-per-video {self.pcm_tracks_per_video}' if self.selected_mode == 'aggressive' else ''}"
@@ -4672,7 +4671,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
             self.clean_log()
             self.command_log(
-                f"python .\\mediafs.py prepare-carriers {format_path(plan.folder)} "
+                f"python .\\latebra.py prepare-carriers {format_path(plan.folder)} "
                 f"--recursive --size {tui_size_token(plan.requested_bytes)} "
                 f"--mode {plan.mode} --capacity-basis {plan.capacity_basis}"
                 f"{f' --pcm-tracks-per-video {self.app.pcm_tracks_per_video}' if plan.mode == 'aggressive' else ''}"
@@ -4707,7 +4706,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
             self.write_log("Formatting encrypted metadata. This may take a moment.")
 
             def target():
-                return format_encrypted_mediafs(
+                return format_encrypted_latebra(
                     self.app.folder,
                     self.password,
                     self.label,
@@ -4729,7 +4728,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                 return
             self.clean_log()
             self.command_log(
-                f"python .\\mediafs.py mount {format_path(self.app.folder)} {self.mountpoint} "
+                f"python .\\latebra.py mount {format_path(self.app.folder)} {self.mountpoint} "
                 "--recursive --include-mkv-void --include-mkv-pcm --include-mp4-free"
             )
 
@@ -4755,8 +4754,8 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
 
             self.run_background("Mounting volume", target, success)
 
-    class MediaFSTuiApp(App):
-        TITLE = "MediaFS"
+    class LatebraTuiApp(App):
+        TITLE = "Latebra"
         CSS = """
         .screen {
             padding: 1 2;
@@ -4807,7 +4806,7 @@ def legacy_textual_tui_command(args: argparse.Namespace) -> int:
                     pass
             self.exit()
 
-    MediaFSTuiApp().run()
+    LatebraTuiApp().run()
     return 0
 
 
@@ -4858,8 +4857,8 @@ def add_volume_arguments(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="mediafs",
-        description="Prepare and inspect media carrier candidates for MediaFS.",
+        prog="latebra",
+        description="Prepare and inspect media carrier candidates for Latebra.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -5122,7 +5121,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     crypto_format.add_argument(
         "--label",
-        default="MediaFS",
+        default="Latebra",
         help="encrypted volume label",
     )
     crypto_format.add_argument(
@@ -5180,7 +5179,7 @@ def build_parser() -> argparse.ArgumentParser:
     fs_put.add_argument("source", help="host file to store")
     fs_put.add_argument(
         "--name",
-        help="flat MediaFS file name; defaults to the source file name",
+        help="flat Latebra file name; defaults to the source file name",
     )
     fs_put.set_defaults(func=fs_put_command)
 
@@ -5189,7 +5188,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="extract a file from the encrypted minimal filesystem",
     )
     add_volume_arguments(fs_get)
-    fs_get.add_argument("name", help="flat MediaFS file name to extract")
+    fs_get.add_argument("name", help="flat Latebra file name to extract")
     fs_get.add_argument("output", help="new host output file to create")
     fs_get.set_defaults(func=fs_get_command)
 
@@ -5198,7 +5197,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="remove a file from the encrypted minimal filesystem",
     )
     add_volume_arguments(fs_rm)
-    fs_rm.add_argument("name", help="flat MediaFS file name to remove")
+    fs_rm.add_argument("name", help="flat Latebra file name to remove")
     fs_rm.set_defaults(func=fs_rm_command)
 
     mount = subparsers.add_parser(
