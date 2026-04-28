@@ -1,7 +1,5 @@
-"""Latebra preparation, carrier discovery, encryption, and mount CLI.
-
-`blobfs.py` remains a historical WinFsp reference; this file contains the
-current prototype implementation.
+"""
+Latebra preparation, carrier discovery, encryption, and mount CLI.
 """
 
 from __future__ import annotations
